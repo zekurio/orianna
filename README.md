@@ -1,5 +1,12 @@
 # Orianna
 
+Source, issues and pull requests live on
+[Tangled](https://tangled.org/zekurio.me/orianna).
+
+```sh
+git clone zekurio.me@knot.zekurio.me:did:plc:c5tl5gu27hssisgzp4x3mmvq/orianna
+```
+
 Orianna is a bot for servers on a self-hosted [Fluxer](https://fluxer.app)
 instance. Invite it to as many servers as you like. Each one gets its own
 settings, which start at the defaults.
@@ -40,7 +47,7 @@ bot its client secret.
 
 ```nix
 {
-  inputs.orianna.url = "github:zekurio/orianna";
+  inputs.orianna.url = "git+https://knot.zekurio.me/did:plc:c5tl5gu27hssisgzp4x3mmvq/orianna";
 
   outputs = { nixpkgs, orianna, ... }: {
     nixosConfigurations.host = nixpkgs.lib.nixosSystem {
@@ -108,14 +115,20 @@ lists. Mention Everyone is for the `@here` on each proposal.
 
 ## Development
 
-The dev shell comes from [devenv](https://devenv.sh) through direnv, with Bun,
-SQLite and ImageMagick.
+The flake's dev shell provides Bun, SQLite and ImageMagick from the same
+nixpkgs as the package build. Enter it with `nix develop`, or run
+`direnv allow` to load it automatically through `.envrc`.
 
 ```sh
+nix develop
+bun install --frozen-lockfile
 cp config.example.json config.json
 echo 'FLUXER_BOT_TOKEN=...' > .env
 bun run dev
 ```
+
+Bun reads the token and client secret from `.env`; the shell doesn't export
+them. Run `bun install --frozen-lockfile` again after `bun.lock` changes.
 
 `bun run dev` restarts the bot when a file changes and reloads open pages of
 the web interface. `bun run typecheck` is the only check there is, so run it

@@ -2,9 +2,10 @@
 
 ## Dev shell
 
-devenv provides the shell through direnv. Outside direnv, prefix commands
-with `devenv shell`, like `devenv shell bun run typecheck`. `nix develop`
-doesn't work here.
+The flake provides the dev shell through `nix develop` or direnv's
+`use flake`. Outside direnv, run commands with `nix develop -c`, like
+`nix develop -c bun run typecheck`. Run `bun install --frozen-lockfile`
+after entering the shell and whenever `bun.lock` changes.
 
 There is no test suite, so run `bun run typecheck` before every commit.
 
@@ -86,7 +87,8 @@ points at its docs.
   mark it with `!` and a `BREAKING CHANGE:` footer saying what to change.
 - Branch from `main`, named with three lowercase words like
   `sticker-tag-limits`, no type prefix.
-- One change per PR, opened with `gh pr create`. The title follows the
-  commit format. The body says what changed and why, calls out config key
-  changes, new migrations and `outputHash` bumps, and says how you checked
-  it (`bun run typecheck`, `nix build`, running against an instance).
+- One change per pull request on [Tangled](https://tangled.org/zekurio.me/orianna).
+  The title follows the commit format. The body says what changed and why,
+  calls out config key changes, new migrations and `outputHash` bumps, and
+  says how you checked it (`bun run typecheck`, `nix build`, running against
+  an instance).

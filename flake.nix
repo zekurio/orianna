@@ -14,6 +14,10 @@
       forAllSystems = f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
+      devShells = forAllSystems (pkgs: {
+        default = pkgs.callPackage ./nix/dev-shell.nix { };
+      });
+
       packages = forAllSystems (pkgs: rec {
         orianna = pkgs.callPackage ./nix/package.nix { };
         default = orianna;

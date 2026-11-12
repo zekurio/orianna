@@ -1,10 +1,3 @@
-# devenv
-.devenv*
-devenv.local.nix
-devenv.local.yaml
-.direnv
-.pre-commit-config.yaml
-
 # bun / node
 node_modules
 dist
@@ -15,5 +8,6 @@ data/
 .env
 
 # nix
+.direnv
 result
 result-*
