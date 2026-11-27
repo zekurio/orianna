@@ -1,12 +1,5 @@
 # Orianna
 
-Source, issues and pull requests live on
-[Tangled](https://tangled.org/zekurio.me/orianna).
-
-```sh
-git clone zekurio.me@knot.zekurio.me:did:plc:c5tl5gu27hssisgzp4x3mmvq/orianna
-```
-
 Orianna is a bot for servers on a self-hosted [Fluxer](https://fluxer.app)
 instance. Invite it to as many servers as you like. Each one gets its own
 settings, which start at the defaults.
