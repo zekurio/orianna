@@ -1,11 +1,20 @@
-import { useAtomSet, useAtomValue } from "@effect/atom-react";
-import { FloppyDiskIcon, PlusIcon, ProhibitIcon, TrashIcon, XIcon } from "@phosphor-icons/react";
 import { Cause, Exit, Result, Schema, SchemaIssue } from "effect";
-import { AsyncResult } from "effect/reactivity";
-import { type FormEvent, type KeyboardEvent, useId, useState } from "react";
-import { toast } from "sonner";
+import {
+  createMemo,
+  createSignal,
+  createStore,
+  createUniqueId,
+  For,
+  Match,
+  Show,
+  snapshot,
+  Switch,
+  untrack,
+} from "solid-js";
+import { FloppyDiskIcon, PlusIcon, ProhibitIcon, TrashIcon, XIcon } from "@/components/icons";
 import { EmojiPicker, type ServerEmoji } from "@/components/EmojiPicker";
 import { Problem } from "@/components/Problem";
+import { Loaded } from "@/components/result";
 import { Button } from "@/components/ui/button";
 import { DialogFooter } from "@/components/ui/dialog";
 import {
@@ -20,10 +29,12 @@ import {
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
-import { Switch } from "@/components/ui/switch";
+import { Switch as Toggle } from "@/components/ui/switch";
+import { toast } from "@/components/ui/toast";
 import { KarmaInput, type KarmaRuleInput, type KarmaSetup } from "../rpc.ts";
 import { numberValue, type Problems, problemAt } from "./admin/shared.tsx";
 import { Api, failureMessage, KARMA_KEYS, karmaSetupQuery } from "./api.ts";
+import { useAtomSet, useAtomValue } from "./atoms.ts";
 import { useGuild } from "./guild.tsx";
 import { KarmaSettingsSkeleton } from "./Karma.tsx";
 
@@ -48,6 +59,8 @@ const ACTIONS: Record<KarmaRuleInput["action"], string> = {
   ban: "Ban",
 };
 
+const ACTION_ENTRIES = Object.entries(ACTIONS) as [KarmaRuleInput["action"], string][];
+
 const decodeInput = Schema.decodeUnknownResult(KarmaInput);
 const formatIssue = SchemaIssue.makeFormatterStandardSchemaV1();
 
@@ -66,43 +79,53 @@ function check(draft: KarmaInput): string[] {
 }
 
 /** The form, once what it offers is in. */
-export function KarmaSettings({ onCancel, onDone }: { onCancel: () => void; onDone: () => void }) {
-  const setup = useAtomValue(karmaSetupQuery(useGuild().id));
-  return AsyncResult.matchWithError(setup, {
-    onInitial: () => <KarmaSettingsSkeleton />,
-    onError: (error) => <Problem message={error._tag === "Refused" ? error.message : undefined} />,
-    onDefect: () => <Problem />,
-    onSuccess: ({ value }) => <KarmaForm setup={value} onCancel={onCancel} onDone={onDone} />,
-  });
+export function KarmaSettings(props: { onCancel: () => void; onDone: () => void }) {
+  const guild = useGuild();
+  const setup = useAtomValue(() => karmaSetupQuery(guild().id));
+  return (
+    <Loaded
+      result={setup()}
+      initial={<KarmaSettingsSkeleton />}
+      failed={(error) => <Problem message={error?._tag === "Refused" ? error.message : undefined} />}
+    >
+      {(value) => <KarmaForm setup={value()} onCancel={props.onCancel} onDone={props.onDone} />}
+    </Loaded>
+  );
 }
 
-function KarmaForm({ setup, onCancel, onDone }: { setup: KarmaSetup; onCancel: () => void; onDone: () => void }) {
-  const { id: guildId } = useGuild();
+function KarmaForm(props: { setup: KarmaSetup; onCancel: () => void; onDone: () => void }) {
+  const guild = useGuild();
   const save = useAtomSet(Api.mutation("setKarma"), { mode: "promiseExit" });
   const disable = useAtomSet(Api.mutation("disableKarma"), { mode: "promiseExit" });
-  const [draft, setDraft] = useState<KarmaInput>(setup.config);
+  // What was saved when the form opened; a copy, since the draft is edited in place.
+  const [draft, setDraft] = createStore<KarmaInput>(structuredClone(untrack(() => props.setup.config)));
   // The form's own problems show once the member tried to save; the bot's stay until the next save.
-  const [submitted, setSubmitted] = useState(false);
-  const [rejected, setRejected] = useState<Problems>([]);
-  const [busy, setBusy] = useState(false);
-  const id = useId();
+  const [submitted, setSubmitted] = createSignal(false);
+  const [rejected, setRejected] = createSignal<Problems>([]);
+  const [busy, setBusy] = createSignal(false);
+  const id = createUniqueId();
 
-  const set = <K extends keyof KarmaInput>(key: K, value: KarmaInput[K]) => setDraft((d) => ({ ...d, [key]: value }));
-  const problems: Problems = [...(submitted ? check(draft) : []), ...rejected];
-  const problem = (path: string) => problemAt(problems, `${ROOT}/${path}`);
+  const set = <K extends keyof KarmaInput>(key: K, value: KarmaInput[K]) => {
+    setDraft((draft) => {
+      Object.assign(draft, { [key]: value });
+    });
+  };
+  const problems = createMemo<Problems>(() => [...(submitted() ? check(draft) : []), ...rejected()]);
+  const problem = (path: string) => problemAt(problems(), `${ROOT}/${path}`);
   // The problems no field shows.
   const shownHere = (p: string) =>
     /^\/karma\/(upvotes\/\d+|downvotes\/\d+|votesPerHour|blocklist\/\d+|rules\/\d+\/(when|value|action|roleId|message)): /.test(
       p,
     );
-  const rest = problems.filter((p) => !shownHere(p));
+  const rest = createMemo(() => problems().filter((p) => !shownHere(p)));
 
-  const submit = async (event: FormEvent) => {
+  const submit = async (event: SubmitEvent) => {
     event.preventDefault();
-    if (busy) return;
-    if (check(draft).length > 0) return setSubmitted(true);
+    if (busy()) return;
+    const input = snapshot(draft);
+    if (check(input).length > 0) return setSubmitted(true);
     setBusy(true);
-    const exit = await save({ payload: { guildId, karma: draft }, reactivityKeys: KARMA_KEYS });
+    const exit = await save({ payload: { guildId: guild().id, karma: input }, reactivityKeys: KARMA_KEYS });
     setBusy(false);
     if (Exit.isFailure(exit)) {
       const failure = Cause.squash(exit.cause) as { _tag?: string; problems?: readonly string[] };
@@ -112,94 +135,97 @@ function KarmaForm({ setup, onCancel, onDone }: { setup: KarmaSetup; onCancel: (
       }
       return toast.error(failureMessage(exit.cause));
     }
-    toast.success(setup.on ? "Saved karma" : "Karma is on");
-    onDone();
+    toast.success(props.setup.on ? "Saved karma" : "Karma is on");
+    props.onDone();
   };
 
   const turnOff = async () => {
     setBusy(true);
-    const exit = await disable({ payload: { guildId }, reactivityKeys: KARMA_KEYS });
+    const exit = await disable({ payload: { guildId: guild().id }, reactivityKeys: KARMA_KEYS });
     setBusy(false);
     if (Exit.isFailure(exit)) return toast.error(failureMessage(exit.cause));
     toast.success("Karma is off", { description: "Members keep their karma." });
-    onDone();
+    props.onDone();
   };
 
   return (
-    <form onSubmit={submit} noValidate className="flex flex-col gap-6">
+    <form onSubmit={submit} novalidate class="flex flex-col gap-6">
       <FieldGroup>
-        <div className="grid gap-x-6 gap-y-5 sm:grid-cols-2">
+        <div class="grid gap-x-6 gap-y-5 sm:grid-cols-2">
           <EmojiList
             list="upvotes"
             legend="Upvotes"
             value={draft.upvotes}
-            server={setup.emojis}
-            problems={problems}
+            server={props.setup.emojis}
+            problems={problems()}
             onChange={(upvotes) => set("upvotes", upvotes)}
           />
           <EmojiList
             list="downvotes"
             legend="Downvotes"
             value={draft.downvotes}
-            server={setup.emojis}
-            problems={problems}
+            server={props.setup.emojis}
+            problems={problems()}
             onChange={(downvotes) => set("downvotes", downvotes)}
           />
 
           <Field data-invalid={problem("votesPerHour") ? true : undefined}>
-            <FieldLabel htmlFor={`${id}-votes`}>Votes per hour</FieldLabel>
+            <FieldLabel for={`${id}-votes`}>Votes per hour</FieldLabel>
             <Input
               id={`${id}-votes`}
               type="number"
-              inputMode="numeric"
+              inputmode="numeric"
               min={1}
               step={1}
               value={numberValue(draft.votesPerHour)}
-              onChange={(e) => set("votesPerHour", e.target.valueAsNumber)}
-              aria-invalid={problem("votesPerHour") ? true : undefined}
+              onInput={(event) => set("votesPerHour", event.currentTarget.valueAsNumber)}
+              aria-invalid={problem("votesPerHour") ? "true" : undefined}
             />
             <FieldDescription>Per member.</FieldDescription>
             <FieldError>{problem("votesPerHour")}</FieldError>
           </Field>
 
-          <Field className="self-start">
-            <FieldLabel htmlFor={`${id}-penalty`}>Downvoting costs the voter a point</FieldLabel>
+          <Field class="self-start">
+            <FieldLabel for={`${id}-penalty`}>Downvoting costs the voter a point</FieldLabel>
             {/* As tall as the input next to it, so the switch lines up with it. */}
-            <div className="flex h-8 items-center">
-              <Switch id={`${id}-penalty`} checked={draft.penalty} onCheckedChange={(on) => set("penalty", on)} />
+            <div class="flex h-8 items-center">
+              <Toggle id={`${id}-penalty`} checked={draft.penalty} onCheckedChange={(on) => set("penalty", on)} />
             </div>
           </Field>
         </div>
 
         <Blocklist
           value={draft.blocklist}
-          names={setup.blocked}
-          problems={problems}
+          names={props.setup.blocked}
+          problems={problems()}
           onChange={(blocklist) => set("blocklist", blocklist)}
         />
 
         <FieldSet>
           <FieldLegend variant="label">Rules</FieldLegend>
-          {draft.rules.length > 0 && (
-            <ul className="flex flex-col gap-4">
-              {draft.rules.map((rule, i) => (
-                <RuleRow
-                  key={i}
-                  rule={rule}
-                  at={`rules/${i}`}
-                  roles={setup.roles}
-                  problems={problems}
-                  onChange={(next) => set("rules", draft.rules.with(i, next))}
-                  onRemove={() => set("rules", draft.rules.filter((_, j) => j !== i))}
-                />
-              ))}
+          <Show when={draft.rules.length > 0}>
+            <ul class="flex flex-col gap-4">
+              <For each={draft.rules} keyed={false}>
+                {(rule, i) => (
+                  <RuleRow
+                    rule={rule()}
+                    at={`rules/${i}`}
+                    roles={props.setup.roles}
+                    problems={problems()}
+                    onChange={(next) => setDraft((draft) => Object.assign(draft, { rules: draft.rules.with(i, next) }))}
+                    onRemove={() =>
+                      setDraft((draft) => Object.assign(draft, { rules: draft.rules.filter((_, j) => j !== i) }))
+                    }
+                  />
+                )}
+              </For>
             </ul>
-          )}
+          </Show>
           <Button
             type="button"
             variant="outline"
             size="sm"
-            className="self-start"
+            class="self-start"
             onClick={() => set("rules", [...draft.rules, { when: "above", value: 10, action: "role" }])}
           >
             <PlusIcon />
@@ -207,36 +233,33 @@ function KarmaForm({ setup, onCancel, onDone }: { setup: KarmaSetup; onCancel: (
           </Button>
         </FieldSet>
 
-        {rest.length > 0 && <Problem message={rest.join("\n")} />}
+        <Show when={rest().length > 0}>
+          <Problem message={rest().join("\n")} />
+        </Show>
       </FieldGroup>
       <DialogFooter>
-        {setup.on && (
-          <Button type="button" variant="destructive" className="sm:mr-auto" disabled={busy} onClick={turnOff}>
+        <Show when={props.setup.on}>
+          <Button type="button" variant="destructive" class="sm:mr-auto" disabled={busy()} onClick={turnOff}>
             <ProhibitIcon />
             Turn off
           </Button>
-        )}
-        <Button type="button" variant="outline" onClick={onCancel} disabled={busy}>
+        </Show>
+        <Button type="button" variant="outline" onClick={props.onCancel} disabled={busy()}>
           <XIcon />
           Cancel
         </Button>
-        <Button type="submit" disabled={busy}>
-          {busy ? <Spinner /> : <FloppyDiskIcon />}
-          {busy ? "Saving…" : setup.on ? "Save" : "Turn on"}
+        <Button type="submit" disabled={busy()}>
+          <Show when={busy()} fallback={<FloppyDiskIcon />}>
+            <Spinner />
+          </Show>
+          {busy() ? "Saving…" : props.setup.on ? "Save" : "Turn on"}
         </Button>
       </DialogFooter>
     </form>
   );
 }
 
-function EmojiList({
-  list,
-  legend,
-  value,
-  server,
-  problems,
-  onChange,
-}: {
+function EmojiList(props: {
   list: "upvotes" | "downvotes";
   legend: string;
   value: readonly string[];
@@ -244,53 +267,53 @@ function EmojiList({
   problems: Problems;
   onChange: (value: readonly string[]) => void;
 }) {
-  const id = useId();
+  const id = createUniqueId();
+  const problem = (index: number) => problemAt(props.problems, `${ROOT}/${props.list}/${index}`);
   return (
     <FieldSet>
-      <FieldLegend variant="label">{legend}</FieldLegend>
-      {value.length > 0 && (
-        <ul className="flex flex-col gap-2">
-          {value.map((emoji, i) => {
-            const problem = problemAt(problems, `${ROOT}/${list}/${i}`);
-            return (
-              <li key={i}>
-                <Field data-invalid={problem ? true : undefined}>
-                  <FieldLabel htmlFor={`${id}-${i}`} className="sr-only">
-                    {legend}, emoji {i + 1}
+      <FieldLegend variant="label">{props.legend}</FieldLegend>
+      <Show when={props.value.length > 0}>
+        <ul class="flex flex-col gap-2">
+          <For each={props.value} keyed={false}>
+            {(emoji, i) => (
+              <li>
+                <Field data-invalid={problem(i) ? true : undefined}>
+                  <FieldLabel for={`${id}-${i}`} class="sr-only">
+                    {props.legend}, emoji {i + 1}
                   </FieldLabel>
-                  <div className="flex gap-2">
+                  <div class="flex gap-2">
                     <EmojiPicker
                       id={`${id}-${i}`}
-                      aria-invalid={problem ? true : undefined}
-                      value={emoji}
-                      server={server}
-                      onChange={(next) => onChange(value.with(i, next))}
+                      aria-invalid={problem(i) ? "true" : undefined}
+                      value={emoji()}
+                      server={props.server}
+                      onChange={(next) => props.onChange(props.value.with(i, next))}
                     />
                     <Button
                       type="button"
                       variant="ghost"
                       size="icon"
-                      className="text-destructive hover:text-destructive"
+                      class="text-destructive hover:text-destructive"
                       aria-label="Remove emoji"
-                      onClick={() => onChange(value.filter((_, j) => j !== i))}
+                      onClick={() => props.onChange(props.value.filter((_, j) => j !== i))}
                     >
                       <TrashIcon />
                     </Button>
                   </div>
-                  <FieldError>{problem}</FieldError>
+                  <FieldError>{problem(i)}</FieldError>
                 </Field>
               </li>
-            );
-          })}
+            )}
+          </For>
         </ul>
-      )}
+      </Show>
       <Button
         type="button"
         variant="outline"
         size="sm"
-        className="self-start"
-        disabled={value.length >= MAX_EMOJI}
-        onClick={() => onChange([...value, ""])}
+        class="self-start"
+        disabled={props.value.length >= MAX_EMOJI}
+        onClick={() => props.onChange([...props.value, ""])}
       >
         <PlusIcon />
         Add emoji
@@ -300,106 +323,94 @@ function EmojiList({
 }
 
 /** Members who can't give or get karma. */
-function Blocklist({
-  value,
-  names,
-  problems,
-  onChange,
-}: {
+function Blocklist(props: {
   value: readonly string[];
   /** Of those still in the server. */
   names: Readonly<Record<string, string>>;
   problems: Problems;
   onChange: (value: readonly string[]) => void;
 }) {
-  const id = useId();
-  const [entry, setEntry] = useState("");
-  const [invalid, setInvalid] = useState(false);
+  const id = createUniqueId();
+  const [entry, setEntry] = createSignal("");
+  const [invalid, setInvalid] = createSignal(false);
 
   const add = () => {
-    const match = MEMBER.exec(entry.trim());
+    const match = MEMBER.exec(entry().trim());
     if (!match) return setInvalid(true);
     const userId = (match[1] ?? match[2])!;
-    if (!value.includes(userId)) onChange([...value, userId]);
+    if (!props.value.includes(userId)) props.onChange([...props.value, userId]);
     setEntry("");
     setInvalid(false);
   };
-  const onKey = (event: KeyboardEvent<HTMLInputElement>) => {
+  const onKey = (event: KeyboardEvent) => {
     // Adds the member instead of saving the form.
     if (event.key === "Enter") {
       event.preventDefault();
       add();
     }
   };
+  const problem = (index: number) => problemAt(props.problems, `${ROOT}/blocklist/${index}`);
 
   return (
     <FieldSet>
       <FieldLegend variant="label">Blocklist</FieldLegend>
-      {value.length > 0 && (
-        <ul className="flex flex-col divide-y rounded-lg border">
-          {value.map((userId, i) => {
-            const problem = problemAt(problems, `${ROOT}/blocklist/${i}`);
-            return (
-              <li key={userId} className="flex flex-col gap-1 px-3 py-2">
-                <div className="flex items-center gap-3">
-                  <span className="min-w-0 flex-1 truncate">
-                    {names[userId] ?? "A member who left"}{" "}
-                    <span className="text-xs text-muted-foreground tabular-nums">{userId}</span>
+      <Show when={props.value.length > 0}>
+        <ul class="flex flex-col divide-y rounded-lg border">
+          <For each={props.value} keyed={false}>
+            {(userId, i) => (
+              <li class="flex flex-col gap-1 px-3 py-2">
+                <div class="flex items-center gap-3">
+                  <span class="min-w-0 flex-1 truncate">
+                    {props.names[userId()] ?? "A member who left"}{" "}
+                    <span class="text-xs text-muted-foreground tabular-nums">{userId()}</span>
                   </span>
                   <Button
                     type="button"
                     variant="ghost"
                     size="icon"
-                    className="text-destructive hover:text-destructive"
+                    class="text-destructive hover:text-destructive"
                     aria-label="Unblock"
-                    onClick={() => onChange(value.filter((_, j) => j !== i))}
+                    onClick={() => props.onChange(props.value.filter((_, j) => j !== i))}
                   >
                     <TrashIcon />
                   </Button>
                 </div>
-                {problem && <p className="text-sm text-destructive">{problem}</p>}
+                <Show when={problem(i)}>{(problem) => <p class="text-sm text-destructive">{problem()}</p>}</Show>
               </li>
-            );
-          })}
+            )}
+          </For>
         </ul>
-      )}
-      <Field data-invalid={invalid ? true : undefined} className="sm:max-w-md">
-        <FieldLabel htmlFor={`${id}-member`} className="sr-only">
+      </Show>
+      <Field data-invalid={invalid() ? true : undefined} class="sm:max-w-md">
+        <FieldLabel for={`${id}-member`} class="sr-only">
           Member to block
         </FieldLabel>
-        <div className="flex gap-2">
+        <div class="flex gap-2">
           <Input
             id={`${id}-member`}
-            value={entry}
-            onChange={(e) => {
-              setEntry(e.target.value);
+            value={entry()}
+            onInput={(event) => {
+              setEntry(event.currentTarget.value);
               setInvalid(false);
             }}
             onKeyDown={onKey}
             placeholder="User ID or mention"
-            autoComplete="off"
-            spellCheck={false}
-            aria-invalid={invalid ? true : undefined}
+            autocomplete="off"
+            spellcheck={false}
+            aria-invalid={invalid() ? "true" : undefined}
           />
-          <Button type="button" variant="outline" onClick={add} disabled={entry.trim() === ""}>
+          <Button type="button" variant="outline" onClick={add} disabled={entry().trim() === ""}>
             <PlusIcon />
             Block
           </Button>
         </div>
-        <FieldError>{invalid ? "That isn't a mention or a user ID." : undefined}</FieldError>
+        <FieldError>{invalid() ? "That isn't a mention or a user ID." : undefined}</FieldError>
       </Field>
     </FieldSet>
   );
 }
 
-function RuleRow({
-  rule,
-  at,
-  roles,
-  problems,
-  onChange,
-  onRemove,
-}: {
+function RuleRow(props: {
   rule: KarmaRuleInput;
   /** Its path under `/karma`, like `rules/0`. */
   at: string;
@@ -408,20 +419,30 @@ function RuleRow({
   onChange: (rule: KarmaRuleInput) => void;
   onRemove: () => void;
 }) {
-  const id = useId();
-  const problem = (key: string) => problemAt(problems, `${ROOT}/${at}/${key}`);
+  const id = createUniqueId();
+  const problem = (key: string) => problemAt(props.problems, `${ROOT}/${props.at}/${key}`);
   const invalid = (key: string) => (problem(key) ? true : undefined);
-  const { roleId: _roleId, message: _message, ...bare } = rule;
-  const known = roles.some((r) => r.id === rule.roleId);
+  const bare = createMemo(() => {
+    const { roleId: _roleId, message: _message, ...rest } = props.rule;
+    return rest;
+  });
+  const known = createMemo(() => props.roles.some((r) => r.id === props.rule.roleId));
+  const unknownRole = createMemo(() => {
+    const roleId = props.rule.roleId;
+    return roleId !== undefined && !known() ? roleId : undefined;
+  });
 
   return (
-    <li className="grid gap-3 sm:grid-cols-[9rem_6rem_9rem_minmax(0,1fr)_auto] sm:items-start">
+    <li class="grid gap-3 sm:grid-cols-[9rem_6rem_9rem_minmax(0,1fr)_auto] sm:items-start">
       <Field data-invalid={invalid("when")}>
-        <FieldLabel htmlFor={`${id}-when`} className="sm:sr-only">
+        <FieldLabel for={`${id}-when`} class="sm:sr-only">
           When karma
         </FieldLabel>
-        <Select value={rule.when} onValueChange={(when) => onChange({ ...rule, when: when as KarmaRuleInput["when"] })}>
-          <SelectTrigger id={`${id}-when`} className="w-full">
+        <Select
+          value={props.rule.when}
+          onValueChange={(when) => props.onChange({ ...props.rule, when: when as KarmaRuleInput["when"] })}
+        >
+          <SelectTrigger id={`${id}-when`} class="w-full">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -433,90 +454,100 @@ function RuleRow({
       </Field>
 
       <Field data-invalid={invalid("value")}>
-        <FieldLabel htmlFor={`${id}-value`} className="sm:sr-only">
+        <FieldLabel for={`${id}-value`} class="sm:sr-only">
           Value
         </FieldLabel>
         <Input
           id={`${id}-value`}
           type="number"
-          inputMode="numeric"
+          inputmode="numeric"
           step={1}
-          value={numberValue(rule.value)}
-          onChange={(e) => onChange({ ...rule, value: e.target.valueAsNumber })}
-          aria-invalid={invalid("value")}
+          value={numberValue(props.rule.value)}
+          onInput={(event) => props.onChange({ ...props.rule, value: event.currentTarget.valueAsNumber })}
+          aria-invalid={invalid("value") ? "true" : undefined}
         />
         <FieldError>{problem("value")}</FieldError>
       </Field>
 
       <Field data-invalid={invalid("action")}>
-        <FieldLabel htmlFor={`${id}-action`} className="sm:sr-only">
+        <FieldLabel for={`${id}-action`} class="sm:sr-only">
           Then
         </FieldLabel>
         <Select
-          value={rule.action}
+          value={props.rule.action}
           // Each action takes its own argument, so the old one goes.
-          onValueChange={(action) => onChange({ ...bare, action: action as KarmaRuleInput["action"] })}
+          onValueChange={(action) => props.onChange({ ...bare(), action: action as KarmaRuleInput["action"] })}
         >
-          <SelectTrigger id={`${id}-action`} className="w-full">
+          <SelectTrigger id={`${id}-action`} class="w-full">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            {Object.entries(ACTIONS).map(([action, label]) => (
-              <SelectItem key={action} value={action}>
-                {label}
-              </SelectItem>
-            ))}
+            <For each={ACTION_ENTRIES}>
+              {([action, label]) => <SelectItem value={action}>{label}</SelectItem>}
+            </For>
           </SelectContent>
         </Select>
         <FieldError>{problem("action")}</FieldError>
       </Field>
 
-      {rule.action === "role" ? (
-        <Field data-invalid={invalid("roleId")}>
-          <FieldLabel htmlFor={`${id}-role`} className="sm:sr-only">
-            Role
-          </FieldLabel>
-          <Select value={rule.roleId ?? ""} onValueChange={(roleId) => onChange({ ...bare, roleId })}>
-            <SelectTrigger id={`${id}-role`} className="w-full" aria-invalid={invalid("roleId")}>
-              <SelectValue placeholder="Pick a role" />
-            </SelectTrigger>
-            <SelectContent>
-              {!known && rule.roleId !== undefined && <SelectItem value={rule.roleId}>Unknown role</SelectItem>}
-              {roles.map((role) => (
-                <SelectItem key={role.id} value={role.id}>
-                  @{role.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <FieldError>{problem("roleId")}</FieldError>
-        </Field>
-      ) : rule.action === "message" ? (
-        <Field data-invalid={invalid("message")}>
-          <FieldLabel htmlFor={`${id}-message`} className="sm:sr-only">
-            Message
-          </FieldLabel>
-          <Input
-            id={`${id}-message`}
-            value={rule.message ?? ""}
-            onChange={(e) => onChange(e.target.value === "" ? bare : { ...bare, message: e.target.value })}
-            placeholder="What the DM says"
-            maxLength={1000}
-            aria-invalid={invalid("message")}
-          />
-          <FieldError>{problem("message")}</FieldError>
-        </Field>
-      ) : (
-        <p className="text-sm text-muted-foreground sm:pt-2">They get a DM first.</p>
-      )}
+      <Switch fallback={<p class="text-sm text-muted-foreground sm:pt-2">They get a DM first.</p>}>
+        <Match when={props.rule.action === "role"}>
+          <Field data-invalid={invalid("roleId")}>
+            <FieldLabel for={`${id}-role`} class="sm:sr-only">
+              Role
+            </FieldLabel>
+            <Select
+              value={props.rule.roleId ?? ""}
+              onValueChange={(roleId) => props.onChange({ ...bare(), roleId })}
+            >
+              <SelectTrigger id={`${id}-role`} class="w-full" aria-invalid={invalid("roleId") ? "true" : undefined}>
+                <SelectValue placeholder="Pick a role" />
+              </SelectTrigger>
+              <SelectContent>
+                <Show when={unknownRole()}>
+                  {(roleId) => <SelectItem value={roleId()}>Unknown role</SelectItem>}
+                </Show>
+                <For each={props.roles}>
+                  {(role) => (
+                    <SelectItem value={role.id}>
+                      @{role.name}
+                    </SelectItem>
+                  )}
+                </For>
+              </SelectContent>
+            </Select>
+            <FieldError>{problem("roleId")}</FieldError>
+          </Field>
+        </Match>
+        <Match when={props.rule.action === "message"}>
+          <Field data-invalid={invalid("message")}>
+            <FieldLabel for={`${id}-message`} class="sm:sr-only">
+              Message
+            </FieldLabel>
+            <Input
+              id={`${id}-message`}
+              value={props.rule.message ?? ""}
+              onInput={(event) =>
+                props.onChange(
+                  event.currentTarget.value === "" ? bare() : { ...bare(), message: event.currentTarget.value },
+                )
+              }
+              placeholder="What the DM says"
+              maxlength={1000}
+              aria-invalid={invalid("message") ? "true" : undefined}
+            />
+            <FieldError>{problem("message")}</FieldError>
+          </Field>
+        </Match>
+      </Switch>
 
       <Button
         type="button"
         variant="ghost"
         size="icon"
-        className="text-destructive hover:text-destructive max-sm:justify-self-end"
+        class="text-destructive hover:text-destructive max-sm:justify-self-end"
         aria-label="Remove rule"
-        onClick={onRemove}
+        onClick={props.onRemove}
       >
         <TrashIcon />
       </Button>

@@ -1,14 +1,15 @@
-import { useAtomSet } from "@effect/atom-react";
-import { ArrowCounterClockwiseIcon, FloppyDiskIcon } from "@phosphor-icons/react";
+import type { JSX } from "@solidjs/web";
 import { Cause, Exit } from "effect";
-import { type FormEvent, type ReactNode, useState } from "react";
-import { toast } from "sonner";
+import { createSignal, Show } from "solid-js";
+import { ArrowCounterClockwiseIcon, FloppyDiskIcon } from "@/components/icons";
 import { Problem } from "@/components/Problem";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
+import { toast } from "@/components/ui/toast";
 import type { BotSettings } from "../../../config.ts";
 import type { AdminSetup } from "../../rpc.ts";
 import { Api, failureMessage, KARMA_KEYS } from "../api.ts";
+import { useAtomSet } from "../atoms.ts";
 import { useGuild } from "../guild.tsx";
 
 // What the Admin tab's sections share. Each section edits a few top-level
@@ -51,14 +52,14 @@ export function problemsUnder(problems: Problems, path: string): string[] {
  * it went in a toast, and keeps the bot's problems for the form to show.
  */
 export function useSave(label: string) {
-  const { id: guildId } = useGuild();
+  const guild = useGuild();
   const save = useAtomSet(Api.mutation("saveSettings"), { mode: "promiseExit" });
-  const [busy, setBusy] = useState(false);
-  const [problems, setProblems] = useState<Problems>([]);
+  const [busy, setBusy] = createSignal(false);
+  const [problems, setProblems] = createSignal<Problems>([]);
 
   const run = async (sections: Record<string, unknown>): Promise<boolean> => {
     setBusy(true);
-    const exit = await save({ payload: { guildId, sections }, reactivityKeys: SAVE_KEYS });
+    const exit = await save({ payload: { guildId: guild().id, sections }, reactivityKeys: SAVE_KEYS });
     setBusy(false);
     if (Exit.isFailure(exit)) {
       const failure = Cause.squash(exit.cause) as { _tag?: string; problems?: readonly string[] };
@@ -83,49 +84,46 @@ export function useSave(label: string) {
  * with Save and Reset while something changed. `problems` are the ones no
  * row shows.
  */
-export function SettingsForm({
-  dirty,
-  busy,
-  problems = [],
-  onSave,
-  onReset,
-  children,
-}: {
+export function SettingsForm(props: {
   dirty: boolean;
   busy: boolean;
   problems?: readonly string[];
   onSave: () => void;
   onReset: () => void;
-  children: ReactNode;
+  children: JSX.Element;
 }) {
-  const submit = (event: FormEvent) => {
+  const submit = (event: SubmitEvent) => {
     event.preventDefault();
-    if (dirty && !busy) onSave();
+    if (props.dirty && !props.busy) props.onSave();
   };
   return (
-    <form onSubmit={submit} noValidate className="flex flex-1 flex-col gap-8">
-      {children}
-      {problems.length > 0 && <Problem message={problems.join("\n")} />}
+    <form onSubmit={submit} novalidate class="flex flex-1 flex-col gap-8">
+      {props.children}
+      <Show when={(props.problems?.length ?? 0) > 0}>
+        <Problem message={props.problems?.join("\n")} />
+      </Show>
       {/* On narrow screens it covers the tab bar, which leaving the changes
           would take; on wide ones it sits on the window's bottom edge while
           the page scrolls under it, and at the end of the page too: it reaches
           into the page's 3rem padding. The form fills the page, so a short one
           pushes it down there as well. */}
-      {(dirty || busy) && (
-        <div className="z-20 flex animate-in items-center justify-between gap-3 bg-popover duration-200 fade-in slide-in-from-bottom-2 max-lg:fixed max-lg:inset-x-0 max-lg:bottom-0 max-lg:box-content max-lg:h-16 max-lg:border-t max-lg:px-4 max-lg:pb-[env(safe-area-inset-bottom)] lg:sticky lg:bottom-0 lg:mt-auto lg:-mb-12 lg:rounded-t-xl lg:border lg:border-b-0 lg:py-2.5 lg:pr-2.5 lg:pl-4 lg:shadow-lg lg:shadow-black/30">
-          <span className="text-sm text-muted-foreground">Unsaved changes</span>
-          <div className="flex gap-2">
-            <Button type="button" variant="ghost" onClick={onReset} disabled={busy}>
+      <Show when={props.dirty || props.busy}>
+        <div class="z-20 flex animate-in items-center justify-between gap-3 bg-popover duration-200 fade-in slide-in-from-bottom-2 max-lg:fixed max-lg:inset-x-0 max-lg:bottom-0 max-lg:box-content max-lg:h-16 max-lg:border-t max-lg:px-4 max-lg:pb-[env(safe-area-inset-bottom)] lg:sticky lg:bottom-0 lg:mt-auto lg:-mb-12 lg:rounded-t-xl lg:border lg:border-b-0 lg:py-2.5 lg:pr-2.5 lg:pl-4 lg:shadow-lg lg:shadow-black/30">
+          <span class="text-sm text-muted-foreground">Unsaved changes</span>
+          <div class="flex gap-2">
+            <Button type="button" variant="ghost" onClick={props.onReset} disabled={props.busy}>
               <ArrowCounterClockwiseIcon />
               Reset
             </Button>
-            <Button type="submit" disabled={busy}>
-              {busy ? <Spinner /> : <FloppyDiskIcon />}
-              {busy ? "Saving…" : "Save"}
+            <Button type="submit" disabled={props.busy}>
+              <Show when={props.busy} fallback={<FloppyDiskIcon />}>
+                <Spinner />
+              </Show>
+              {props.busy ? "Saving…" : "Save"}
             </Button>
           </div>
         </div>
-      )}
+      </Show>
     </form>
   );
 }

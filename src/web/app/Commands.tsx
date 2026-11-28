@@ -1,7 +1,6 @@
-import { useAtomValue } from "@effect/atom-react";
-import { MagnifyingGlass, ShieldStar } from "@phosphor-icons/react";
 import { AsyncResult } from "effect/reactivity";
-import { useDeferredValue, useMemo, useState } from "react";
+import { createDeferred, createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
+import { MagnifyingGlassIcon, ShieldStarIcon } from "@/components/icons";
 import { ListCardSkeleton, Placeholder, TextSkeleton } from "@/components/loading";
 import { PageHeader, SectionTitle, WithSidebar } from "@/components/page";
 import { Problem } from "@/components/Problem";
@@ -10,6 +9,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import type { CommandInfo, CommandSection } from "../rpc.ts";
 import { Api } from "./api.ts";
+import { useAtomValue } from "./atoms.ts";
 import { useGuild } from "./guild.tsx";
 import { MessageText } from "./MessageText.tsx";
 
@@ -22,21 +22,30 @@ const NO_NAMES = { users: {}, channels: {}, emojis: {} };
 const FINE_POINTER = window.matchMedia("(pointer: fine)").matches;
 
 export function CommandsPage() {
-  const { id: guildId } = useGuild();
-  const commands = useAtomValue(Api.query("commands", { guildId }));
-  const [query, setQuery] = useState("");
-  const failed = (
-    <>
-      <PageHeader title="Commands" />
-      <Problem />
-    </>
+  const guild = useGuild();
+  const commands = useAtomValue(() => Api.query("commands", { guildId: guild().id }));
+  const [query, setQuery] = createSignal("");
+  const state = createMemo(() =>
+    AsyncResult.matchWithError(commands(), {
+      onInitial: () => ({ failed: false, sections: undefined }),
+      onError: () => ({ failed: true, sections: undefined }),
+      onDefect: () => ({ failed: true, sections: undefined }),
+      onSuccess: ({ value }) => ({ failed: false, sections: value }),
+    }),
   );
-  return AsyncResult.matchWithError(commands, {
-    onInitial: () => <CommandBrowser sections={undefined} query={query} onQuery={setQuery} />,
-    onError: () => failed,
-    onDefect: () => failed,
-    onSuccess: ({ value }) => <CommandBrowser sections={value} query={query} onQuery={setQuery} />,
-  });
+  return (
+    <Show
+      when={!state().failed}
+      fallback={
+        <>
+          <PageHeader title="Commands" />
+          <Problem />
+        </>
+      }
+    >
+      <CommandBrowser sections={state().sections} query={query()} onQuery={setQuery} />
+    </Show>
+  );
 }
 
 /** The element a section's link jumps to. */
@@ -47,149 +56,169 @@ const sectionId = (title: string) => "commands-" + title.toLowerCase();
  * left edge on wide screens, and only the search above the list on narrow
  * ones. Without sections, they're still loading.
  */
-function CommandBrowser({
-  sections,
-  query,
-  onQuery,
-}: {
+function CommandBrowser(props: {
   sections: readonly CommandSection[] | undefined;
   query: string;
   onQuery: (query: string) => void;
 }) {
-  const { prefix } = useGuild();
+  const guild = useGuild();
   // Typing stays quick however long the list is.
-  const deferred = useDeferredValue(query);
-  const shown = useMemo(() => {
-    const terms = termsOf(deferred, prefix);
-    return (sections ?? [])
+  const deferred = createDeferred(() => props.query);
+  const shown = createMemo(() => {
+    const terms = termsOf(deferred(), guild().prefix);
+    return (props.sections ?? [])
       .map((section) => ({ ...section, commands: section.commands.filter((c) => matches(c, terms)) }))
       .filter((section) => section.commands.length > 0);
-  }, [sections, deferred, prefix]);
+  });
 
   const sidebar = (
     <>
-      <InputGroup className="sm:max-w-md lg:max-w-none">
+      <InputGroup class="sm:max-w-md lg:max-w-none">
         <InputGroupAddon>
-          <MagnifyingGlass />
+          <MagnifyingGlassIcon />
         </InputGroupAddon>
         <InputGroupInput
           type="search"
-          value={query}
-          onChange={(e) => onQuery(e.target.value)}
+          value={props.query}
+          onInput={(e) => props.onQuery(e.currentTarget.value)}
           placeholder="Find a command"
           aria-label="Find a command"
           // A phone would open its keyboard over the list.
-          autoFocus={FINE_POINTER}
+          autofocus={FINE_POINTER}
         />
       </InputGroup>
-      {shown.length > 0 && (
-        <nav aria-label="Sections" className="hidden flex-col gap-0.5 lg:flex">
-          {shown.map((section) => (
-            <a
-              key={section.title}
-              href={"#" + sectionId(section.title)}
-              className="flex items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-sm text-muted-foreground no-underline hover:bg-muted hover:text-foreground"
-            >
-              {section.title}
-              <span className="tabular-nums">{section.commands.length}</span>
-            </a>
-          ))}
+      <Show when={shown().length > 0}>
+        <nav aria-label="Sections" class="hidden flex-col gap-0.5 lg:flex">
+          <For each={shown()}>
+            {(section) => (
+              <a
+                href={"#" + sectionId(section.title)}
+                class="flex items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-sm text-muted-foreground no-underline hover:bg-muted hover:text-foreground"
+              >
+                {section.title}
+                <span class="tabular-nums">{section.commands.length}</span>
+              </a>
+            )}
+          </For>
         </nav>
-      )}
+      </Show>
     </>
   );
 
   return (
     <WithSidebar header={<PageHeader title="Commands" />} sidebar={sidebar}>
-      {sections === undefined ? (
-        <Placeholder label="Loading the commands" className="flex flex-col gap-8">
-          {[4, 3].map((rows, i) => (
-            <div key={i} className="flex flex-col gap-3">
-              <TextSkeleton className="h-7 w-36" />
-              <ListCardSkeleton title={false} rows={rows} />
-            </div>
-          ))}
-        </Placeholder>
-      ) : shown.length === 0 ? (
-        <Empty>
-          <EmptyHeader>
-            <EmptyMedia variant="icon">
-              <MagnifyingGlass />
-            </EmptyMedia>
-            <EmptyTitle>No command matches</EmptyTitle>
-            <EmptyDescription>
-              Nothing matches <q>{deferred.trim()}</q>.
-            </EmptyDescription>
-          </EmptyHeader>
-        </Empty>
-      ) : (
-        <div className="flex flex-col gap-8">
-          {shown.map((section) => (
-            <section key={section.title} id={sectionId(section.title)} className="flex scroll-mt-8 flex-col gap-3">
-              <SectionTitle>{section.title}</SectionTitle>
-              <Card className="gap-0 py-0">
-                <ul className="divide-y">
-                  {section.commands.map((command) => (
-                    <CommandRow key={command.name} command={command} />
-                  ))}
-                </ul>
-              </Card>
-            </section>
-          ))}
-        </div>
-      )}
+      <Switch
+        fallback={
+          <div class="flex flex-col gap-8">
+            <For each={shown()}>
+              {(section) => (
+                <section id={sectionId(section.title)} class="flex scroll-mt-8 flex-col gap-3">
+                  <SectionTitle>{section.title}</SectionTitle>
+                  <Card class="gap-0 py-0">
+                    <ul class="divide-y">
+                      <For each={section.commands}>
+                        {(command) => <CommandRow command={command} />}
+                      </For>
+                    </ul>
+                  </Card>
+                </section>
+              )}
+            </For>
+          </div>
+        }
+      >
+        <Match when={props.sections === undefined}>
+          <Placeholder label="Loading the commands" class="flex flex-col gap-8">
+            <For each={[4, 3]}>
+              {(rows) => (
+                <div class="flex flex-col gap-3">
+                  <TextSkeleton class="h-7 w-36" />
+                  <ListCardSkeleton title={false} rows={rows} />
+                </div>
+              )}
+            </For>
+          </Placeholder>
+        </Match>
+        <Match when={props.sections !== undefined && shown().length === 0}>
+          <Empty>
+            <EmptyHeader>
+              <EmptyMedia variant="icon">
+                <MagnifyingGlassIcon />
+              </EmptyMedia>
+              <EmptyTitle>No command matches</EmptyTitle>
+              <EmptyDescription>
+                Nothing matches <q>{deferred().trim()}</q>.
+              </EmptyDescription>
+            </EmptyHeader>
+          </Empty>
+        </Match>
+      </Switch>
     </WithSidebar>
   );
 }
 
-function CommandRow({ command }: { command: CommandInfo }) {
-  const { prefix } = useGuild();
+function CommandRow(props: { command: CommandInfo }) {
+  const guild = useGuild();
   return (
-    <li className="flex flex-col gap-3 px-3 py-3.5 sm:px-5 sm:py-4">
-      <div className="flex flex-col gap-1">
-        <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-          <p className="font-mono text-sm wrap-anywhere">
-            <span className="font-semibold">
-              {prefix}
-              {command.name}
+    <li class="flex flex-col gap-3 px-3 py-3.5 sm:px-5 sm:py-4">
+      <div class="flex flex-col gap-1">
+        <div class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+          <p class="font-mono text-sm wrap-anywhere">
+            <span class="font-semibold">
+              {guild().prefix}
+              {props.command.name}
             </span>
-            {command.usage && <span className="text-muted-foreground"> {command.usage}</span>}
+            <Show when={props.command.usage}>
+              {(usage) => <span class="text-muted-foreground"> {usage()}</span>}
+            </Show>
           </p>
-          {command.adminOnly ? (
+          <Show
+            when={props.command.adminOnly}
+            fallback={
+              <Show when={props.command.permission}>
+                {(permission) => (
+                  <span
+                    class="font-mono text-xs text-muted-foreground"
+                    title="The permission it takes, which you have."
+                  >
+                    {permission()}
+                  </span>
+                )}
+              </Show>
+            }
+          >
             <span
-              className="flex items-center gap-1 text-xs text-muted-foreground"
+              class="flex items-center gap-1 text-xs text-muted-foreground"
               title="Only the server owner and members with Administrator may run it."
             >
-              <ShieldStar className="size-3.5" />
+              <ShieldStarIcon class="size-3.5" />
               Admins
             </span>
-          ) : (
-            command.permission && (
-              <span className="font-mono text-xs text-muted-foreground" title="The permission it takes, which you have.">
-                {command.permission}
-              </span>
-            )
-          )}
+          </Show>
         </div>
-        <MessageText text={command.description} names={NO_NAMES} />
-        {command.details && (
-          <div className="text-muted-foreground">
-            <MessageText text={command.details} names={NO_NAMES} />
-          </div>
-        )}
-      </div>
-      {command.options.length > 0 && (
-        <dl className="grid gap-x-6 gap-y-1.5 text-sm sm:grid-cols-[max-content_1fr]">
-          {command.options.map((option) => (
-            <div key={option.name} className="contents">
-              <dt className="font-mono">{option.usage}</dt>
-              <dd className="text-muted-foreground">
-                <MessageText text={option.description} names={NO_NAMES} />
-              </dd>
+        <MessageText text={props.command.description} names={NO_NAMES} />
+        <Show when={props.command.details}>
+          {(details) => (
+            <div class="text-muted-foreground">
+              <MessageText text={details()} names={NO_NAMES} />
             </div>
-          ))}
+          )}
+        </Show>
+      </div>
+      <Show when={props.command.options.length > 0}>
+        <dl class="grid gap-x-6 gap-y-1.5 text-sm sm:grid-cols-[max-content_1fr]">
+          <For each={props.command.options}>
+            {(option) => (
+              <div class="contents">
+                <dt class="font-mono">{option.usage}</dt>
+                <dd class="text-muted-foreground">
+                  <MessageText text={option.description} names={NO_NAMES} />
+                </dd>
+              </div>
+            )}
+          </For>
         </dl>
-      )}
+      </Show>
     </li>
   );
 }

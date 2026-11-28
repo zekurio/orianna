@@ -1,22 +1,28 @@
-import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult } from "effect/reactivity";
+import { type Accessor, createMemo } from "solid-js";
 import type { EmojiCategory, UnicodeEmoji } from "../rpc.ts";
 import { Api } from "./api.ts";
+import { useAtomValue } from "./atoms.ts";
 
 // The Unicode emoji for the picker come from the bot, which names them the
 // way Fluxer does. They're drawn the way Fluxer draws them too.
 
-/** The categories once they've loaded; empty when they couldn't be. */
-export function useUnicodeEmojis(): readonly EmojiCategory[] | undefined {
+/**
+ * The categories once they've loaded; empty when they couldn't be. Returns
+ * an accessor, so read it with `categories()`.
+ */
+export function useUnicodeEmojis(): Accessor<readonly EmojiCategory[] | undefined> {
   // They never change while the bot runs, so they're kept for the visit.
   const result = useAtomValue(Api.query("unicodeEmoji", undefined, { timeToLive: "1 hour" }));
-  return AsyncResult.matchWithError(result, {
-    onInitial: () => undefined,
-    // The server's own emoji are still there to pick from.
-    onError: () => [],
-    onDefect: () => [],
-    onSuccess: ({ value }) => value,
-  });
+  return createMemo(() =>
+    AsyncResult.matchWithError(result(), {
+      onInitial: () => undefined,
+      // The server's own emoji are still there to pick from.
+      onError: () => [],
+      onDefect: () => [],
+      onSuccess: ({ value }) => value,
+    }),
+  );
 }
 
 /**

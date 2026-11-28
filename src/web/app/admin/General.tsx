@@ -1,5 +1,5 @@
-import { XIcon } from "@phosphor-icons/react";
-import { useId, useState } from "react";
+import { createMemo, createStore, createUniqueId, For, Show } from "solid-js";
+import { XIcon } from "@/components/icons";
 import { SettingRow, SettingsGroup } from "@/components/settings";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -11,48 +11,71 @@ import { differs, problemAt, problemsUnder, type SectionProps, SettingsForm, use
 
 const CHANNELS = "/commandChannels";
 
-export function GeneralSection({ setup, settings }: SectionProps) {
+export function GeneralSection(props: SectionProps) {
   const { save, busy, problems } = useSave("the general settings");
-  const saved = { prefix: settings.prefix, commandChannels: settings.commandChannels };
-  const [draft, setDraft] = useState(saved);
-  const id = useId();
-  const names = new Map(setup.channels.map((c) => [c.id, c.name]));
-  const addable = setup.channels.filter((c) => !draft.commandChannels.includes(c.id));
-  const prefixProblem = draft.prefix.trim() === "" ? "The prefix can't be empty." : problemAt(problems, "/prefix");
-  const channelProblems = draft.commandChannels.flatMap((channelId, i) => {
-    const problem = problemAt(problems, `${CHANNELS}/${i}`);
-    return problem ? [`#${names.get(channelId) ?? channelId}: ${problem}`] : [];
-  });
+  const saved = () => ({ prefix: props.settings.prefix, commandChannels: props.settings.commandChannels });
+  const [draft, setDraft] = createStore<{ prefix: string; commandChannels: string[] }>(
+    (d) => {
+      d.prefix = props.settings.prefix;
+      d.commandChannels = [...props.settings.commandChannels];
+    },
+    { prefix: "", commandChannels: [] },
+  );
+  const id = createUniqueId();
+  const names = createMemo(() => new Map(props.setup.channels.map((c) => [c.id, c.name])));
+  const addable = createMemo(() => props.setup.channels.filter((c) => !draft.commandChannels.includes(c.id)));
+  const prefixProblem = createMemo(() =>
+    draft.prefix.trim() === "" ? "The prefix can't be empty." : problemAt(problems(), "/prefix"),
+  );
+  const channelProblems = createMemo(() =>
+    draft.commandChannels.flatMap((channelId, i) => {
+      const problem = problemAt(problems(), `${CHANNELS}/${i}`);
+      return problem ? [`#${names().get(channelId) ?? channelId}: ${problem}`] : [];
+    }),
+  );
+  const labelOf = (channelId: string) => {
+    const name = names().get(channelId);
+    return name === undefined ? `Unknown channel ${channelId}` : `#${name}`;
+  };
 
   return (
     <SettingsForm
-      dirty={differs(draft, saved)}
-      busy={busy}
+      dirty={differs(draft, saved())}
+      busy={busy()}
       problems={[
-        ...problemsUnder(problems, "/prefix").filter((p) => !p.startsWith("/prefix: ")),
-        ...problemsUnder(problems, CHANNELS).filter((p) => !/^\/commandChannels\/\d+: /.test(p)),
+        ...problemsUnder(problems(), "/prefix").filter((p) => !p.startsWith("/prefix: ")),
+        ...problemsUnder(problems(), CHANNELS).filter((p) => !/^\/commandChannels\/\d+: /.test(p)),
       ]}
       onSave={() => {
-        if (draft.prefix.trim() !== "") save({ ...draft, prefix: draft.prefix.trim() });
+        if (draft.prefix.trim() !== "") {
+          save({ prefix: draft.prefix.trim(), commandChannels: [...draft.commandChannels] });
+        }
       }}
-      onReset={() => setDraft(saved)}
+      onReset={() => {
+        setDraft((d) => {
+          d.prefix = props.settings.prefix;
+          d.commandChannels = [...props.settings.commandChannels];
+        });
+      }}
     >
       <SettingsGroup title="Commands">
         <SettingRow
           id={`${id}-prefix`}
           title="Prefix"
-          problem={prefixProblem}
+          problem={prefixProblem()}
           control={
             <Input
               id={`${id}-prefix`}
               value={draft.prefix}
-              onChange={(e) => setDraft({ ...draft, prefix: e.target.value })}
-              maxLength={16}
-              autoComplete="off"
-              spellCheck={false}
-              aria-invalid={prefixProblem ? true : undefined}
+              onInput={(event) => setDraft((d) => {
+                d.prefix = event.currentTarget.value;
+              })}
+              maxlength={16}
+              autocomplete="off"
+              spellcheck="false"
+              aria-invalid={prefixProblem() ? "true" : undefined}
               aria-describedby={`${id}-prefix-description`}
-              className="w-32 font-mono"
+              class="w-32 font-mono"
             />
           }
         />
@@ -61,56 +84,47 @@ export function GeneralSection({ setup, settings }: SectionProps) {
           title="Command channels"
           wide
           description={draft.commandChannels.length === 0 ? "All channels" : undefined}
-          problem={channelProblems.join("\n") || undefined}
+          problem={channelProblems().join("\n") || undefined}
           control={
             // Always empty, so picking a channel adds it and the placeholder comes back.
             <Select
               value=""
-              onValueChange={(channelId) =>
-                setDraft({ ...draft, commandChannels: [...draft.commandChannels, channelId] })
-              }
-              disabled={addable.length === 0}
+              onValueChange={(channelId) => setDraft((d) => {
+                d.commandChannels.push(channelId);
+              })}
+              disabled={addable().length === 0}
             >
-              <SelectTrigger id={`${id}-channels`} className="w-full sm:w-56">
+              <SelectTrigger id={`${id}-channels`} class="w-full sm:w-56">
                 <SelectValue placeholder="Add a channel" />
               </SelectTrigger>
               <SelectContent>
-                {addable.map((c) => (
-                  <SelectItem key={c.id} value={c.id}>
-                    #{c.name}
-                  </SelectItem>
-                ))}
+                <For each={addable()}>{(channel) => <SelectItem value={channel.id}>#{channel.name}</SelectItem>}</For>
               </SelectContent>
             </Select>
           }
         >
-          {draft.commandChannels.length > 0 && (
-            <ul className="flex flex-wrap gap-2">
-              {draft.commandChannels.map((channelId, i) => {
-                const name = names.get(channelId);
-                const label = name === undefined ? `Unknown channel ${channelId}` : `#${name}`;
-                return (
-                  <li
-                    key={channelId}
-                    className="flex h-8 items-center gap-1 rounded-lg border bg-background pr-1 pl-2.5 text-sm"
-                  >
-                    {label}
+          <Show when={draft.commandChannels.length > 0}>
+            <ul class="flex flex-wrap gap-2">
+              <For each={draft.commandChannels}>
+                {(channelId, i) => (
+                  <li class="flex h-8 items-center gap-1 rounded-lg border bg-background pr-1 pl-2.5 text-sm">
+                    {labelOf(channelId)}
                     <Button
                       type="button"
                       variant="ghost"
                       size="icon-xs"
-                      aria-label={`Remove ${label}`}
-                      onClick={() =>
-                        setDraft({ ...draft, commandChannels: draft.commandChannels.filter((_, j) => j !== i) })
-                      }
+                      aria-label={`Remove ${labelOf(channelId)}`}
+                      onClick={() => setDraft((d) => {
+                        d.commandChannels.splice(i(), 1);
+                      })}
                     >
                       <XIcon />
                     </Button>
                   </li>
-                );
-              })}
+                )}
+              </For>
             </ul>
-          )}
+          </Show>
         </SettingRow>
       </SettingsGroup>
     </SettingsForm>

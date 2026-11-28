@@ -1,7 +1,7 @@
-import * as React from "react"
-import { cva, type VariantProps } from "class-variance-authority"
-import { cn } from "cn"
-import { Slot } from "radix-ui"
+import type { ComponentProps } from "@solidjs/web";
+import { cva, type VariantProps } from "class-variance-authority";
+import { omit } from "solid-js";
+import { cn } from "cn";
 
 const buttonVariants = cva(
   "group/button inline-flex shrink-0 items-center justify-center rounded-lg border border-transparent bg-clip-padding text-sm font-medium whitespace-nowrap transition-all outline-none select-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 active:not-aria-[haspopup]:translate-y-px disabled:pointer-events-none disabled:opacity-50 aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20 dark:aria-invalid:border-destructive/50 dark:aria-invalid:ring-destructive/40 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
@@ -37,30 +37,25 @@ const buttonVariants = cva(
       variant: "default",
       size: "default",
     },
-  }
-)
+  },
+);
 
-function Button({
-  className,
-  variant = "default",
-  size = "default",
-  asChild = false,
-  ...props
-}: React.ComponentProps<"button"> &
-  VariantProps<typeof buttonVariants> & {
-    asChild?: boolean
-  }) {
-  const Comp = asChild ? Slot.Root : "button"
+type ButtonProps = ComponentProps<"button"> &
+  VariantProps<typeof buttonVariants> & { class?: string };
 
+/** A native button, styled like shadcn's. It doesn't submit a form unless told to. */
+function Button(props: ButtonProps) {
+  const rest = omit(props, "class", "variant", "size", "type");
   return (
-    <Comp
+    <button
       data-slot="button"
-      data-variant={variant}
-      data-size={size}
-      className={cn(buttonVariants({ variant, size, className }))}
-      {...props}
+      data-variant={props.variant ?? "default"}
+      data-size={props.size ?? "default"}
+      type={props.type ?? "button"}
+      class={cn(buttonVariants({ variant: props.variant, size: props.size }), props.class)}
+      {...rest}
     />
-  )
+  );
 }
 
-export { Button, buttonVariants }
+export { Button, buttonVariants, type ButtonProps };

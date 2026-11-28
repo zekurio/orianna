@@ -1,27 +1,31 @@
-import { cva, type VariantProps } from "class-variance-authority"
-import { cn } from "cn"
+import type { ComponentProps } from "@solidjs/web";
+import { cva, type VariantProps } from "class-variance-authority";
+import { omit } from "solid-js";
+import { cn } from "cn";
 
-function Empty({ className, ...props }: React.ComponentProps<"div">) {
+function Empty(props: ComponentProps<"div"> & { class?: string }) {
+  const rest = omit(props, "class");
   return (
     <div
       data-slot="empty"
-      className={cn(
+      class={cn(
         "flex w-full min-w-0 flex-1 flex-col items-center justify-center gap-4 rounded-xl bg-card p-6 text-center text-balance ring-1 ring-foreground/10 md:p-12",
-        className
+        props.class,
       )}
-      {...props}
+      {...rest}
     />
-  )
+  );
 }
 
-function EmptyHeader({ className, ...props }: React.ComponentProps<"div">) {
+function EmptyHeader(props: ComponentProps<"div"> & { class?: string }) {
+  const rest = omit(props, "class");
   return (
     <div
       data-slot="empty-header"
-      className={cn("flex max-w-sm flex-col items-center gap-2", className)}
-      {...props}
+      class={cn("flex max-w-sm flex-col items-center gap-2", props.class)}
+      {...rest}
     />
-  )
+  );
 }
 
 const emptyMediaVariants = cva(
@@ -36,61 +40,63 @@ const emptyMediaVariants = cva(
     defaultVariants: {
       variant: "default",
     },
-  }
-)
+  },
+);
 
-function EmptyMedia({
-  className,
-  variant = "default",
-  ...props
-}: React.ComponentProps<"div"> & VariantProps<typeof emptyMediaVariants>) {
+function EmptyMedia(
+  props: ComponentProps<"div"> & VariantProps<typeof emptyMediaVariants> & { class?: string },
+) {
+  const rest = omit(props, "class", "variant");
   return (
     <div
       data-slot="empty-icon"
-      data-variant={variant}
-      className={cn(emptyMediaVariants({ variant, className }))}
-      {...props}
+      data-variant={props.variant ?? "default"}
+      class={cn(emptyMediaVariants({ variant: props.variant }), props.class)}
+      {...rest}
     />
-  )
+  );
 }
 
-function EmptyTitle({ className, ...props }: React.ComponentProps<"div">) {
+function EmptyTitle(props: ComponentProps<"div"> & { class?: string }) {
+  const rest = omit(props, "class");
   return (
     <div
       data-slot="empty-title"
-      className={cn(
+      class={cn(
         "font-heading text-sm font-medium tracking-tight",
-        className
+        props.class,
       )}
-      {...props}
+      {...rest}
     />
-  )
+  );
 }
 
-function EmptyDescription({ className, ...props }: React.ComponentProps<"p">) {
+function EmptyDescription(props: ComponentProps<"div"> & { class?: string }) {
+  const rest = omit(props, "class");
   return (
     <div
       data-slot="empty-description"
-      className={cn(
+      class={cn(
         "text-sm/relaxed text-muted-foreground [&>a]:underline [&>a]:underline-offset-4 [&>a:hover]:text-primary",
-        className
+        props.class,
       )}
-      {...props}
+      {...rest}
     />
-  )
+  );
 }
 
-function EmptyContent({ className, ...props }: React.ComponentProps<"div">) {
+function EmptyContent(props: ComponentProps<"div"> & { class?: string }) {
+  const rest = omit(props, "class");
   return (
     <div
       data-slot="empty-content"
-      className={cn(
+      class={cn(
         "flex w-full max-w-sm min-w-0 flex-col items-center gap-2.5 text-sm text-balance",
-        className
+        props.class,
       )}
-      {...props}
+      {...rest}
     />
-  )
+  );
 }
 
 export {
@@ -100,4 +106,4 @@ export {
   EmptyDescription,
   EmptyContent,
   EmptyMedia,
-}
+};

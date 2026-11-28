@@ -1,21 +1,20 @@
-import * as React from "react"
-import { cn } from "cn"
-import { Label as LabelPrimitive } from "radix-ui"
+import type { ComponentProps } from "@solidjs/web";
+import { Label as LabelPrimitive } from "@ui-sdk/solid/label";
+import { omit } from "solid-js";
+import { cn } from "cn";
 
-function Label({
-  className,
-  ...props
-}: React.ComponentProps<typeof LabelPrimitive.Root>) {
+function Label(props: ComponentProps<typeof LabelPrimitive> & { class?: string }) {
+  const rest = omit(props, "class");
   return (
-    <LabelPrimitive.Root
+    <LabelPrimitive
       data-slot="label"
-      className={cn(
+      class={cn(
         "flex items-center gap-2 text-sm leading-none font-medium select-none group-data-[disabled=true]:pointer-events-none group-data-[disabled=true]:opacity-50 peer-disabled:cursor-not-allowed peer-disabled:opacity-50",
-        className
+        props.class,
       )}
-      {...props}
+      {...rest}
     />
-  )
+  );
 }
 
-export { Label }
+export { Label };

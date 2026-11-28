@@ -1,3 +1,8 @@
+/* ui-sdk puts the few styles its behaviours need, like hiding closed popups
+   and stripping the browser's popover chrome, in a layer of its own at
+   runtime. Declared first, it sits under the app's utilities. */
+@layer ui-sdk;
+
 /* Classes come from the app's files only. Without source(), Tailwind also
    builds whatever looks like a class in the bot's code and in packages. */
 @import "tailwindcss" source(".");

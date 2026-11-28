@@ -1,27 +1,24 @@
-"use client"
+import type { ComponentProps } from "@solidjs/web";
+import { Separator as SeparatorPrimitive } from "@ui-sdk/solid/separator";
+import { omit } from "solid-js";
+import { cn } from "cn";
 
-import * as React from "react"
-import { cn } from "cn"
-import { Separator as SeparatorPrimitive } from "radix-ui"
-
-function Separator({
-  className,
-  orientation = "horizontal",
-  decorative = true,
-  ...props
-}: React.ComponentProps<typeof SeparatorPrimitive.Root>) {
+function Separator(
+  props: ComponentProps<typeof SeparatorPrimitive> & { class?: string },
+) {
+  const rest = omit(props, "class", "orientation", "decorative");
   return (
-    <SeparatorPrimitive.Root
+    <SeparatorPrimitive
       data-slot="separator"
-      decorative={decorative}
-      orientation={orientation}
-      className={cn(
+      decorative={props.decorative ?? true}
+      orientation={props.orientation ?? "horizontal"}
+      class={cn(
         "shrink-0 bg-border data-horizontal:h-px data-horizontal:w-full data-vertical:w-px data-vertical:self-stretch",
-        className
+        props.class,
       )}
-      {...props}
+      {...rest}
     />
-  )
+  );
 }
 
-export { Separator }
+export { Separator };

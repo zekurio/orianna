@@ -2,7 +2,7 @@ import type { BuildOutput } from "bun";
 import tailwind from "bun-plugin-tailwind";
 import type { Encoding, WebFile } from "../src/web/assets.ts";
 import cn from "./cn.ts";
-import icons from "./icons.ts";
+import solid from "./solid.ts";
 
 // `bun run build`: the bot, the web interface and the migrations in one
 // executable, dist/orianna. The `bun build` CLI can't load plugins yet, and
@@ -16,7 +16,9 @@ import icons from "./icons.ts";
 
 const WEB = "dist/web";
 
-// What --production does.
+// What --production does. scripts/solid.ts reads it too, to leave out the
+// names Solid's development build shows.
+process.env.NODE_ENV = "production";
 const define = { "process.env.NODE_ENV": JSON.stringify("production") };
 
 function check(result: BuildOutput): BuildOutput {
@@ -55,7 +57,7 @@ const web = check(
     splitting: true,
     minify: true,
     define,
-    plugins: [tailwind, icons, cn],
+    plugins: [tailwind, solid, cn],
   }),
 );
 

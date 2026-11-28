@@ -28,18 +28,28 @@ points at its docs.
 
 ## Web app
 
-- Add UI primitives with `bunx --bun shadcn@latest add <name>`. Use only the
-  semantic colours from `src/web/app/styles.css`, and build pages on
+- The app is [Solid 2](https://docs.solidjs.com); read
+  `node_modules/solid-js/CHEATSHEET.md` before changing it, since it isn't
+  React or Solid 1. Its UI primitives in `src/web/app/components/ui` are
+  built on [ui-sdk](https://ui-sdk.dev)'s `@ui-sdk/solid` parts, whose docs
+  are in `node_modules/@ui-sdk/solid/docs/llms.txt`. Use only the semantic
+  colours from `src/web/app/styles.css`, and build pages on
   `src/web/app/components/page.tsx` instead of setting widths or colours.
+- Icons come from `src/web/app/components/icons.tsx`. Add one to `ICONS` in
+  `scripts/icons.ts` and run `bun run icons`.
 - Put a feature's settings on its own page. The Admin tab is for server-wide
   settings and features without a page.
-- Report how an action went with `toast` from `sonner`. Inline messages are
+- Report how an action went with `toast` from
+  `src/web/app/components/ui/toast.tsx`. Inline messages are
   for form field problems and data that didn't load.
 - While loading, show skeletons inside `Placeholder`
   (`src/web/app/components/loading.tsx`). No "Loading…" text; spinners only
   in buttons whose action is running.
-- Shared or page-surviving UI state goes in a zustand store; the rest in
-  `useState`.
+- Read calls with `useAtomValue` from `src/web/app/atoms.ts`, and show their
+  results with `Loaded` (`src/web/app/components/result.tsx`) where a form
+  or other state lives under them.
+- Shared or page-surviving UI state goes in signals at module scope; the
+  rest in `createSignal` or `createStore` in the component.
 - RPC calls are defined in `src/web/rpc.ts` and implemented in
   `src/web/handlers.ts`. A failure a member should read is an error in the
   call's schema; wrap anything else in `hide`.

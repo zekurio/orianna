@@ -1,10 +1,18 @@
-import { cn } from "cn"
-import { SpinnerIcon } from "@phosphor-icons/react"
+import { cn } from "cn";
+import { SpinnerIcon } from "@/components/icons";
 
-function Spinner({ className, ...props }: React.ComponentProps<"svg">) {
+/** A spinning icon for the button whose action is running. */
+function Spinner(props: { class?: string }) {
   return (
-    <SpinnerIcon data-slot="spinner" role="status" aria-label="Loading" className={cn("size-4 animate-spin", className)} {...props} />
-  )
+    <span
+      data-slot="spinner"
+      role="status"
+      aria-label="Loading"
+      class={cn("inline-flex size-4 items-center justify-center animate-spin", props.class)}
+    >
+      <SpinnerIcon size="100%" />
+    </span>
+  );
 }
 
-export { Spinner }
+export { Spinner };

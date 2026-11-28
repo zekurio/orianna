@@ -1,86 +1,113 @@
-import * as React from "react"
-import { cn } from "cn"
-import { Popover as PopoverPrimitive } from "radix-ui"
+import type { ComponentProps, JSX } from "@solidjs/web";
+import {
+  Popover as PopoverPrimitive,
+  PopoverClose as PopoverClosePrimitive,
+  PopoverContent as PopoverContentPrimitive,
+  PopoverDescription as PopoverDescriptionPrimitive,
+  PopoverTitle as PopoverTitlePrimitive,
+  PopoverTrigger as PopoverTriggerPrimitive,
+} from "@ui-sdk/solid/popover";
+import { omit } from "solid-js";
+import { cn } from "cn";
 
-function Popover({
-  ...props
-}: React.ComponentProps<typeof PopoverPrimitive.Root>) {
-  return <PopoverPrimitive.Root data-slot="popover" {...props} />
+// A panel of controls beside the thing they change. It's placed against its
+// trigger and flipped into the page when there's no room.
+
+function Popover(props: ComponentProps<typeof PopoverPrimitive>) {
+  return <PopoverPrimitive {...props} />;
 }
 
-function PopoverTrigger({
-  ...props
-}: React.ComponentProps<typeof PopoverPrimitive.Trigger>) {
-  return <PopoverPrimitive.Trigger data-slot="popover-trigger" {...props} />
+type PopoverTriggerProps = Omit<ComponentProps<typeof PopoverTriggerPrimitive>, "class" | "children"> & {
+  class?: string;
+  children?: JSX.Element;
+};
+
+function PopoverTrigger(props: PopoverTriggerProps) {
+  const rest = omit(props, "class");
+  return <PopoverTriggerPrimitive data-slot="popover-trigger" class={props.class} {...rest} />;
 }
 
-function PopoverContent({
-  className,
-  align = "center",
-  sideOffset = 4,
-  ...props
-}: React.ComponentProps<typeof PopoverPrimitive.Content>) {
+type PopoverContentProps = Omit<ComponentProps<typeof PopoverContentPrimitive>, "class" | "children"> & {
+  class?: string;
+  children?: JSX.Element;
+  align?: "start" | "center" | "end";
+  sideOffset?: number;
+};
+
+function PopoverContent(props: PopoverContentProps) {
+  const rest = omit(props, "class", "align", "sideOffset");
   return (
-    <PopoverPrimitive.Portal>
-      <PopoverPrimitive.Content
-        data-slot="popover-content"
-        align={align}
-        sideOffset={sideOffset}
-        className={cn(
-          "z-50 flex w-72 origin-(--radix-popover-content-transform-origin) flex-col gap-2.5 rounded-lg bg-popover p-2.5 text-sm text-popover-foreground shadow-md ring-1 ring-foreground/10 outline-hidden duration-100 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
-          className
-        )}
-        {...props}
-      />
-    </PopoverPrimitive.Portal>
-  )
-}
-
-function PopoverAnchor({
-  ...props
-}: React.ComponentProps<typeof PopoverPrimitive.Anchor>) {
-  return <PopoverPrimitive.Anchor data-slot="popover-anchor" {...props} />
-}
-
-function PopoverHeader({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="popover-header"
-      className={cn("flex flex-col gap-0.5 text-sm", className)}
-      {...props}
+    <PopoverContentPrimitive
+      data-slot="popover-content"
+      align={props.align ?? "center"}
+      sideOffset={props.sideOffset ?? 4}
+      class={cn(
+        "z-50 flex w-72 origin-(--transform-origin) flex-col gap-2.5 rounded-lg bg-popover p-2.5 text-sm text-popover-foreground shadow-md ring-1 ring-foreground/10 outline-hidden duration-100 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
+        props.class,
+      )}
+      {...rest}
     />
-  )
+  );
 }
 
-function PopoverTitle({ className, ...props }: React.ComponentProps<"h2">) {
+/**
+ * Kept for the old API. A popover is now anchored to its trigger, or to the
+ * element its `anchor` prop names, so this renders a plain element.
+ */
+function PopoverAnchor(props: ComponentProps<"div"> & { class?: string }) {
+  const rest = omit(props, "class");
+  return <div data-slot="popover-anchor" class={props.class} {...rest} />;
+}
+
+function PopoverClose(props: Omit<ComponentProps<typeof PopoverClosePrimitive>, "class" | "children"> & {
+  class?: string;
+  children?: JSX.Element;
+}) {
+  const rest = omit(props, "class");
+  return <PopoverClosePrimitive data-slot="popover-close" class={props.class} {...rest} />;
+}
+
+function PopoverHeader(props: ComponentProps<"div"> & { class?: string }) {
+  const rest = omit(props, "class");
+  return <div data-slot="popover-header" class={cn("flex flex-col gap-0.5 text-sm", props.class)} {...rest} />;
+}
+
+/** Names the popover, which is what screen readers hear for it. */
+function PopoverTitle(props: Omit<ComponentProps<typeof PopoverTitlePrimitive>, "class" | "children"> & {
+  class?: string;
+  children?: JSX.Element;
+}) {
+  const rest = omit(props, "class");
   return (
-    <div
+    <PopoverTitlePrimitive
       data-slot="popover-title"
-      className={cn("font-medium", className)}
-      {...props}
+      class={cn("font-sans font-medium", props.class)}
+      {...rest}
     />
-  )
+  );
 }
 
-function PopoverDescription({
-  className,
-  ...props
-}: React.ComponentProps<"p">) {
+function PopoverDescription(props: Omit<ComponentProps<typeof PopoverDescriptionPrimitive>, "class" | "children"> & {
+  class?: string;
+  children?: JSX.Element;
+}) {
+  const rest = omit(props, "class");
   return (
-    <p
+    <PopoverDescriptionPrimitive
       data-slot="popover-description"
-      className={cn("text-muted-foreground", className)}
-      {...props}
+      class={cn("text-muted-foreground", props.class)}
+      {...rest}
     />
-  )
+  );
 }
 
 export {
   Popover,
   PopoverAnchor,
+  PopoverClose,
   PopoverContent,
   PopoverDescription,
   PopoverHeader,
   PopoverTitle,
   PopoverTrigger,
-}
+};

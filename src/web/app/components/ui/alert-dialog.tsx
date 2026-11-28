@@ -1,184 +1,201 @@
-import * as React from "react"
-import { cn } from "cn"
-import { AlertDialog as AlertDialogPrimitive } from "radix-ui"
+import type { ComponentProps, JSX } from "@solidjs/web";
+import {
+  AlertDialog as AlertDialogPrimitive,
+  AlertDialogBackdrop as AlertDialogBackdropPrimitive,
+  AlertDialogClose as AlertDialogClosePrimitive,
+  AlertDialogContent as AlertDialogContentPrimitive,
+  AlertDialogDescription as AlertDialogDescriptionPrimitive,
+  AlertDialogTitle as AlertDialogTitlePrimitive,
+  AlertDialogTrigger as AlertDialogTriggerPrimitive,
+} from "@ui-sdk/solid/alert-dialog";
+import { type VariantProps } from "class-variance-authority";
+import { omit } from "solid-js";
+import { cn } from "cn";
 
-import { Button } from "@/components/ui/button"
+import { buttonVariants } from "@/components/ui/button";
 
-function AlertDialog({
-  ...props
-}: React.ComponentProps<typeof AlertDialogPrimitive.Root>) {
-  return <AlertDialogPrimitive.Root data-slot="alert-dialog" {...props} />
+// A question that waits for an answer. Both buttons close it; the one that
+// agrees passes `value="confirm"`.
+
+function AlertDialog(props: ComponentProps<typeof AlertDialogPrimitive>) {
+  return <AlertDialogPrimitive {...props} />;
 }
 
-function AlertDialogTrigger({
-  ...props
-}: React.ComponentProps<typeof AlertDialogPrimitive.Trigger>) {
-  return (
-    <AlertDialogPrimitive.Trigger data-slot="alert-dialog-trigger" {...props} />
-  )
+type AlertDialogTriggerProps = Omit<ComponentProps<typeof AlertDialogTriggerPrimitive>, "class" | "children"> & {
+  class?: string;
+  children?: JSX.Element;
+};
+
+function AlertDialogTrigger(props: AlertDialogTriggerProps) {
+  const rest = omit(props, "class");
+  return <AlertDialogTriggerPrimitive data-slot="alert-dialog-trigger" class={props.class} {...rest} />;
 }
 
-function AlertDialogPortal({
-  ...props
-}: React.ComponentProps<typeof AlertDialogPrimitive.Portal>) {
-  return (
-    <AlertDialogPrimitive.Portal data-slot="alert-dialog-portal" {...props} />
-  )
+/** Kept for the old API: the dialog brings its own layer, so its children render as they are. */
+function AlertDialogPortal(props: { children?: JSX.Element }) {
+  return <>{props.children}</>;
 }
 
-function AlertDialogOverlay({
-  className,
-  ...props
-}: React.ComponentProps<typeof AlertDialogPrimitive.Overlay>) {
+type AlertDialogOverlayProps = Omit<ComponentProps<typeof AlertDialogBackdropPrimitive>, "class" | "children"> & {
+  class?: string;
+  children?: JSX.Element;
+};
+
+function AlertDialogOverlay(props: AlertDialogOverlayProps) {
+  const rest = omit(props, "class");
   return (
-    <AlertDialogPrimitive.Overlay
+    <AlertDialogBackdropPrimitive
       data-slot="alert-dialog-overlay"
-      className={cn(
+      class={cn(
         "fixed inset-0 z-50 bg-black/10 duration-100 supports-backdrop-filter:backdrop-blur-xs data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0",
-        className
+        props.class,
       )}
-      {...props}
+      {...rest}
     />
-  )
+  );
 }
 
-function AlertDialogContent({
-  className,
-  size = "default",
-  ...props
-}: React.ComponentProps<typeof AlertDialogPrimitive.Content> & {
-  size?: "default" | "sm"
-}) {
+type AlertDialogContentProps = Omit<ComponentProps<typeof AlertDialogContentPrimitive>, "class" | "children"> & {
+  class?: string;
+  children?: JSX.Element;
+  size?: "default" | "sm";
+};
+
+function AlertDialogContent(props: AlertDialogContentProps) {
+  const rest = omit(props, "class", "children", "size");
   return (
-    <AlertDialogPortal>
+    <>
       <AlertDialogOverlay />
-      <AlertDialogPrimitive.Content
+      <AlertDialogContentPrimitive
         data-slot="alert-dialog-content"
-        data-size={size}
-        className={cn(
+        data-size={props.size ?? "default"}
+        class={cn(
           "group/alert-dialog-content fixed top-1/2 left-1/2 z-50 grid w-full -translate-x-1/2 -translate-y-1/2 gap-4 rounded-xl bg-popover p-4 text-popover-foreground ring-1 ring-foreground/10 duration-100 outline-none data-[size=default]:max-w-xs data-[size=sm]:max-w-xs data-[size=default]:sm:max-w-sm data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
-          className
+          props.class,
         )}
-        {...props}
-      />
-    </AlertDialogPortal>
-  )
+        {...rest}
+      >
+        {props.children}
+      </AlertDialogContentPrimitive>
+    </>
+  );
 }
 
-function AlertDialogHeader({
-  className,
-  ...props
-}: React.ComponentProps<"div">) {
+function AlertDialogHeader(props: ComponentProps<"div"> & { class?: string }) {
+  const rest = omit(props, "class");
   return (
     <div
       data-slot="alert-dialog-header"
-      className={cn(
+      class={cn(
         "grid grid-rows-[auto_1fr] place-items-center gap-1.5 text-center has-data-[slot=alert-dialog-media]:grid-rows-[auto_auto_1fr] has-data-[slot=alert-dialog-media]:gap-x-4 sm:group-data-[size=default]/alert-dialog-content:place-items-start sm:group-data-[size=default]/alert-dialog-content:text-left sm:group-data-[size=default]/alert-dialog-content:has-data-[slot=alert-dialog-media]:grid-rows-[auto_1fr]",
-        className
+        props.class,
       )}
-      {...props}
+      {...rest}
     />
-  )
+  );
 }
 
-function AlertDialogFooter({
-  className,
-  ...props
-}: React.ComponentProps<"div">) {
+function AlertDialogFooter(props: ComponentProps<"div"> & { class?: string }) {
+  const rest = omit(props, "class");
   return (
     <div
       data-slot="alert-dialog-footer"
-      className={cn(
+      class={cn(
         "-mx-4 -mb-4 flex flex-col-reverse gap-2 rounded-b-xl border-t bg-muted/50 p-4 group-data-[size=sm]/alert-dialog-content:grid group-data-[size=sm]/alert-dialog-content:grid-cols-2 sm:flex-row sm:justify-end",
-        className
+        props.class,
       )}
-      {...props}
+      {...rest}
     />
-  )
+  );
 }
 
-function AlertDialogMedia({
-  className,
-  ...props
-}: React.ComponentProps<"div">) {
+function AlertDialogMedia(props: ComponentProps<"div"> & { class?: string }) {
+  const rest = omit(props, "class");
   return (
     <div
       data-slot="alert-dialog-media"
-      className={cn(
+      class={cn(
         "mb-2 inline-flex size-10 items-center justify-center rounded-md bg-muted sm:group-data-[size=default]/alert-dialog-content:row-span-2 *:[svg:not([class*='size-'])]:size-6",
-        className
+        props.class,
       )}
-      {...props}
+      {...rest}
     />
-  )
+  );
 }
 
-function AlertDialogTitle({
-  className,
-  ...props
-}: React.ComponentProps<typeof AlertDialogPrimitive.Title>) {
+type AlertDialogTitleProps = Omit<ComponentProps<typeof AlertDialogTitlePrimitive>, "class" | "children"> & {
+  class?: string;
+  children?: JSX.Element;
+};
+
+function AlertDialogTitle(props: AlertDialogTitleProps) {
+  const rest = omit(props, "class");
   return (
-    <AlertDialogPrimitive.Title
+    <AlertDialogTitlePrimitive
       data-slot="alert-dialog-title"
-      className={cn(
+      class={cn(
         "font-heading text-base font-medium sm:group-data-[size=default]/alert-dialog-content:group-has-data-[slot=alert-dialog-media]/alert-dialog-content:col-start-2",
-        className
+        props.class,
       )}
-      {...props}
+      {...rest}
     />
-  )
+  );
 }
 
-function AlertDialogDescription({
-  className,
-  ...props
-}: React.ComponentProps<typeof AlertDialogPrimitive.Description>) {
+type AlertDialogDescriptionProps = Omit<
+  ComponentProps<typeof AlertDialogDescriptionPrimitive>,
+  "class" | "children"
+> & {
+  class?: string;
+  children?: JSX.Element;
+};
+
+function AlertDialogDescription(props: AlertDialogDescriptionProps) {
+  const rest = omit(props, "class");
   return (
-    <AlertDialogPrimitive.Description
+    <AlertDialogDescriptionPrimitive
       data-slot="alert-dialog-description"
-      className={cn(
+      class={cn(
         "text-sm text-balance text-muted-foreground md:text-pretty *:[a]:underline *:[a]:underline-offset-3 *:[a]:hover:text-foreground",
-        className
+        props.class,
       )}
-      {...props}
+      {...rest}
     />
-  )
+  );
 }
 
-function AlertDialogAction({
-  className,
-  variant = "default",
-  size = "default",
-  ...props
-}: React.ComponentProps<typeof AlertDialogPrimitive.Action> &
-  Pick<React.ComponentProps<typeof Button>, "variant" | "size">) {
+type AlertDialogActionProps = Omit<ComponentProps<typeof AlertDialogClosePrimitive>, "class" | "children"> &
+  VariantProps<typeof buttonVariants> & {
+    class?: string;
+    children?: JSX.Element;
+  };
+
+function AlertDialogAction(props: AlertDialogActionProps) {
+  const rest = omit(props, "class", "variant", "size");
   return (
-    <Button variant={variant} size={size} asChild>
-      <AlertDialogPrimitive.Action
-        data-slot="alert-dialog-action"
-        className={cn(className)}
-        {...props}
-      />
-    </Button>
-  )
+    <AlertDialogClosePrimitive
+      data-slot="alert-dialog-action"
+      class={cn(buttonVariants({ variant: props.variant, size: props.size }), props.class)}
+      {...rest}
+    />
+  );
 }
 
-function AlertDialogCancel({
-  className,
-  variant = "outline",
-  size = "default",
-  ...props
-}: React.ComponentProps<typeof AlertDialogPrimitive.Cancel> &
-  Pick<React.ComponentProps<typeof Button>, "variant" | "size">) {
+type AlertDialogCancelProps = Omit<ComponentProps<typeof AlertDialogClosePrimitive>, "class" | "children"> &
+  VariantProps<typeof buttonVariants> & {
+    class?: string;
+    children?: JSX.Element;
+  };
+
+function AlertDialogCancel(props: AlertDialogCancelProps) {
+  const rest = omit(props, "class", "variant", "size");
   return (
-    <Button variant={variant} size={size} asChild>
-      <AlertDialogPrimitive.Cancel
-        data-slot="alert-dialog-cancel"
-        className={cn(className)}
-        {...props}
-      />
-    </Button>
-  )
+    <AlertDialogClosePrimitive
+      data-slot="alert-dialog-cancel"
+      class={cn(buttonVariants({ variant: props.variant ?? "outline", size: props.size }), props.class)}
+      {...rest}
+    />
+  );
 }
 
 export {
@@ -194,4 +211,4 @@ export {
   AlertDialogPortal,
   AlertDialogTitle,
   AlertDialogTrigger,
-}
+};

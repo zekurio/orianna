@@ -1,7 +1,7 @@
-import { MagnifyingGlass, UsersThree } from "@phosphor-icons/react";
+import { MagnifyingGlassIcon, UsersThreeIcon } from "@/components/icons";
 import { PageHeader } from "@/components/page";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
-import { Button } from "@/components/ui/button";
+import { buttonVariants } from "@/components/ui/button";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { useSession } from "./App.tsx";
 import { ProfileKarma } from "./ProfileKarma.tsx";
@@ -11,20 +11,20 @@ import { Link } from "./router.tsx";
 // and the one for members who share no guild with the bot.
 
 export function ProfilePage() {
-  const { user, guilds } = useSession();
+  const session = useSession();
   return (
     <>
       <PageHeader title="Profile" />
-      <div className="flex items-center gap-4 px-1">
-        <Avatar className="size-14">
-          <AvatarImage src={user.avatarUrl} alt="" />
-          <AvatarFallback>{user.name.slice(0, 1)}</AvatarFallback>
+      <div class="flex items-center gap-4 px-1">
+        <Avatar class="size-14">
+          <AvatarImage src={session().user.avatarUrl} alt="" />
+          <AvatarFallback>{session().user.name.slice(0, 1)}</AvatarFallback>
         </Avatar>
-        <div className="grid min-w-0 gap-0.5">
-          <strong className="truncate font-heading text-[1.375rem]/7">{user.name}</strong>
-          <span className="text-muted-foreground">
-            {user.tag !== user.name ? `${user.tag} · ` : ""}
-            {guilds.length === 1 ? "1 server" : `${guilds.length} servers`} with Orianna
+        <div class="grid min-w-0 gap-0.5">
+          <strong class="truncate font-heading text-[1.375rem]/7">{session().user.name}</strong>
+          <span class="text-muted-foreground">
+            {session().user.tag !== session().user.name ? `${session().user.tag} · ` : ""}
+            {session().guilds.length === 1 ? "1 server" : `${session().guilds.length} servers`} with Orianna
           </span>
         </div>
       </div>
@@ -33,24 +33,24 @@ export function ProfilePage() {
   );
 }
 
-export function NotFoundPage({ path }: { path: string }) {
+export function NotFoundPage(props: { path: string }) {
   return (
     <>
       <PageHeader title="Nothing here" />
       <Empty>
         <EmptyHeader>
           <EmptyMedia variant="icon">
-            <MagnifyingGlass />
+            <MagnifyingGlassIcon />
           </EmptyMedia>
           <EmptyTitle>No such page</EmptyTitle>
           <EmptyDescription>
-            There's no page at <code>{path}</code>.
+            There's no page at <code>{props.path}</code>.
           </EmptyDescription>
         </EmptyHeader>
         <EmptyContent>
-          <Button variant="outline" asChild>
-            <Link to="/">Go back</Link>
-          </Button>
+          <Link to="/" class={buttonVariants({ variant: "outline" })}>
+            Go back
+          </Link>
         </EmptyContent>
       </Empty>
     </>
@@ -65,15 +65,15 @@ export function NoGuildsPage() {
       <Empty>
         <EmptyHeader>
           <EmptyMedia variant="icon">
-            <UsersThree />
+            <UsersThreeIcon />
           </EmptyMedia>
           <EmptyTitle>Orianna isn't in any of your servers</EmptyTitle>
           <EmptyDescription>Servers show up here once it joins one you're in.</EmptyDescription>
         </EmptyHeader>
         <EmptyContent>
-          <Button variant="outline" asChild>
-            <Link to="/profile">Open your profile</Link>
-          </Button>
+          <Link to="/profile" class={buttonVariants({ variant: "outline" })}>
+            Open your profile
+          </Link>
         </EmptyContent>
       </Empty>
     </>

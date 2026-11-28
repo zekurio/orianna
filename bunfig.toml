@@ -1,8 +1,8 @@
 # Bun.serve bundles the web interface with these when running from source;
 # scripts/build.ts does the same for the compiled bot. Tailwind builds the
-# styles, and scripts/icons.ts keeps the icon weights the app draws.
+# styles, and scripts/solid.ts compiles the app's JSX for Solid.
 [serve.static]
-plugins = ["bun-plugin-tailwind", "./scripts/icons.ts"]
+plugins = ["bun-plugin-tailwind", "./scripts/solid.ts"]
 
 [install]
 # bun-plugin-tailwind asks for the `bun` package as a peer. The bot runs on

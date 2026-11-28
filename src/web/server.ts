@@ -12,7 +12,7 @@ import { OAuth } from "./oauth.ts";
 import { type SignInError, WebRpcs } from "./rpc.ts";
 import { randomToken, SESSION_COOKIE, SESSION_TTL, Sessions } from "./sessions.ts";
 
-// The web interface: a React app built from app/index.html, the calls it
+// The web interface: a Solid app built from app/index.html, the calls it
 // makes at /rpc, and signing in and out. Members sign in with their
 // Fluxer account; the session cookie names a row in web_sessions. The
 // requests the bot answers itself are logged; the app's pages and scripts

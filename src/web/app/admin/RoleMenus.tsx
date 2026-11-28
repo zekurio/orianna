@@ -1,6 +1,6 @@
-import { PlusIcon, TrashIcon } from "@phosphor-icons/react";
-import { useId, useState } from "react";
+import { createMemo, createStore, createUniqueId, For, Show, snapshot } from "solid-js";
 import { EmojiPicker } from "@/components/EmojiPicker";
+import { PlusIcon, TrashIcon } from "@/components/icons";
 import { SettingRow, SettingsGroup } from "@/components/settings";
 import { Button } from "@/components/ui/button";
 import { Field, FieldError, FieldLabel } from "@/components/ui/field";
@@ -24,8 +24,9 @@ import {
 // the section changes. Optional keys stay out of the draft while they're
 // empty, since the bot refuses empty descriptions.
 
-type Menu = RoleMenuConfig;
-type Option = Menu["options"][number];
+type Menu = { name: string; title: string; description?: string; mode: "multi" | "single"; channelId?: string; options: Option[] };
+type Option = { emoji: string; roleId: string; description?: string };
+type Config = { channelId: string; menus: Menu[] };
 
 /** A menu's channel when it uses the default one; Select can't take an empty value. */
 const DEFAULT_CHANNEL = "default";
@@ -43,95 +44,143 @@ function optional<K extends string>(key: K, value: string): { [P in K]?: string 
   return (value === "" ? {} : { [key]: value }) as { [P in K]?: string };
 }
 
-export function RoleMenusSection({ setup, settings }: SectionProps) {
-  const saved = settings.roleMenus;
-  const [draft, setDraft] = useState<RoleMenusConfig | undefined>(saved);
+/** The form's own copy of the saved menus, which it changes in place. */
+const toOption = (option: RoleMenuConfig["options"][number]): Option => ({
+  emoji: option.emoji,
+  roleId: option.roleId,
+  ...optional("description", option.description ?? ""),
+});
+const toMenu = (menu: RoleMenuConfig): Menu => ({
+  name: menu.name,
+  title: menu.title,
+  mode: menu.mode,
+  options: menu.options.map(toOption),
+  ...optional("description", menu.description ?? ""),
+  ...optional("channelId", menu.channelId ?? ""),
+});
+const toConfig = (config: RoleMenusConfig): Config => ({
+  channelId: config.channelId,
+  menus: config.menus.map(toMenu),
+});
+
+export function RoleMenusSection(props: SectionProps) {
+  const saved = () => props.settings.roleMenus;
+  const [draft, setDraft] = createStore<{ config: Config | undefined }>(
+    (d) => {
+      d.config = props.settings.roleMenus === undefined ? undefined : toConfig(props.settings.roleMenus);
+    },
+    { config: undefined },
+  );
   const { save, busy, problems } = useSave("role menus");
-  const id = useId();
+  const id = createUniqueId();
 
   const turn = (on: boolean) =>
-    setDraft(on ? (saved ?? { channelId: setup.channels[0]?.id ?? "", menus: [emptyMenu()] }) : undefined);
-  const setMenus = (menus: readonly Menu[]) => draft && setDraft({ ...draft, menus });
-  const setMenu = (i: number, menu: Menu) => draft && setMenus(draft.menus.with(i, menu));
+    setDraft((d) => {
+      const current = saved();
+      d.config = on
+        ? current === undefined
+          ? { channelId: props.setup.channels[0]?.id ?? "", menus: [emptyMenu()] }
+          : toConfig(current)
+        : undefined;
+    });
+  const setMenu = (i: number, menu: Menu) =>
+    setDraft((d) => {
+      if (d.config) d.config.menus[i] = menu;
+    });
 
   // The problems no field shows, like ones about a whole menu or option.
   const shownHere = (problem: string) =>
     /^\/roleMenus\/(channelId|menus\/\d+\/(name|title|description|mode|channelId|options|options\/\d+\/(emoji|roleId|description))): /.test(
       problem,
     );
-  const rest = problemsUnder(problems, ROOT).filter((p) => !draft || !shownHere(p));
+  const rest = createMemo(() => problemsUnder(problems(), ROOT).filter((p) => !draft.config || !shownHere(p)));
 
   return (
     <SettingsForm
-      dirty={differs(draft, saved)}
-      busy={busy}
-      problems={rest}
-      onSave={() => save({ roleMenus: draft ?? null })}
-      onReset={() => setDraft(saved)}
+      dirty={differs(draft.config, saved())}
+      busy={busy()}
+      problems={rest()}
+      onSave={() => save({ roleMenus: draft.config === undefined ? null : snapshot(draft.config) })}
+      onReset={() =>
+        setDraft((d) => {
+          const current = saved();
+          d.config = current === undefined ? undefined : toConfig(current);
+        })
+      }
     >
       <SettingsGroup title="Role menus">
         <SettingRow
           id={`${id}-on`}
           title="Post role menus"
           description="The bot's role has to be above the roles it gives."
-          control={<Switch id={`${id}-on`} checked={draft !== undefined} onCheckedChange={turn} />}
+          control={<Switch id={`${id}-on`} checked={draft.config !== undefined} onCheckedChange={turn} />}
         />
-        {draft && (
-          <SettingRow
-            id={`${id}-channel`}
-            title="Default channel"
-            wide
-            problem={problemAt(problems, `${ROOT}/channelId`)}
-            control={
-              <ChannelSelect
-                id={`${id}-channel`}
-                value={draft.channelId}
-                channels={setup.channels}
-                onChange={(channelId) => setDraft({ ...draft, channelId })}
-              />
-            }
-          />
-        )}
+        <Show when={draft.config}>
+          {(config) => (
+            <SettingRow
+              id={`${id}-channel`}
+              title="Default channel"
+              wide
+              problem={problemAt(problems(), `${ROOT}/channelId`)}
+              control={
+                <ChannelSelect
+                  id={`${id}-channel`}
+                  value={config().channelId}
+                  channels={props.setup.channels}
+                  onChange={(channelId) =>
+                    setDraft((d) => {
+                      if (d.config) d.config.channelId = channelId;
+                    })
+                  }
+                />
+              }
+            />
+          )}
+        </Show>
       </SettingsGroup>
 
-      {draft && (
-        <>
-          {draft.menus.map((menu, i) => (
-            <MenuEditor
-              // By position: names change while they're typed.
-              key={i}
-              menu={menu}
-              at={`${ROOT}/menus/${i}`}
-              setup={setup}
-              problems={problems}
-              onChange={(next) => setMenu(i, next)}
-              onRemove={() => setMenus(draft.menus.filter((_, j) => j !== i))}
-            />
-          ))}
+      <Show when={draft.config}>
+        {(config) => (
+          <>
+            <For each={config().menus} keyed={false}>
+              {(menu, i) => (
+                <MenuEditor
+                  // By position: names change while they're typed.
+                  menu={menu()}
+                  at={`${ROOT}/menus/${i}`}
+                  setup={props.setup}
+                  problems={problems()}
+                  onChange={(next) => setMenu(i, next)}
+                  onRemove={() =>
+                    setDraft((d) => {
+                      if (d.config) d.config.menus.splice(i, 1);
+                    })
+                  }
+                />
+              )}
+            </For>
 
-          <Button
-            type="button"
-            variant="outline"
-            className="self-start"
-            onClick={() => setMenus([...draft.menus, emptyMenu()])}
-          >
-            <PlusIcon />
-            Add menu
-          </Button>
-        </>
-      )}
+            <Button
+              type="button"
+              variant="outline"
+              class="self-start"
+              onClick={() =>
+                setDraft((d) => {
+                  if (d.config) d.config.menus.push(emptyMenu());
+                })
+              }
+            >
+              <PlusIcon />
+              Add menu
+            </Button>
+          </>
+        )}
+      </Show>
     </SettingsForm>
   );
 }
 
-function MenuEditor({
-  menu,
-  at,
-  setup,
-  problems,
-  onChange,
-  onRemove,
-}: {
+function MenuEditor(props: {
   menu: Menu;
   /** Its path in the settings, like `/roleMenus/menus/0`. */
   at: string;
@@ -140,23 +189,29 @@ function MenuEditor({
   onChange: (menu: Menu) => void;
   onRemove: () => void;
 }) {
-  const id = useId();
-  const problem = (key: string) => problemAt(problems, `${at}/${key}`);
-  const invalid = (key: string) => (problem(key) ? true : undefined);
-  const setOption = (j: number, option: Option) => onChange({ ...menu, options: menu.options.with(j, option) });
-  const { description: _description, ...withoutDescription } = menu;
-  const { channelId: _channelId, ...withoutChannel } = menu;
+  const id = createUniqueId();
+  const problem = (key: string) => problemAt(props.problems, `${props.at}/${key}`);
+  const invalid = (key: string) => problem(key) !== undefined;
+  const setOption = (j: number, option: Option) => props.onChange({ ...props.menu, options: props.menu.options.with(j, option) });
+  const withoutDescription = () => {
+    const { description: _description, ...rest } = props.menu;
+    return rest;
+  };
+  const withoutChannel = () => {
+    const { channelId: _channelId, ...rest } = props.menu;
+    return rest;
+  };
 
   return (
     <SettingsGroup
-      title={menu.title || menu.name || "New menu"}
+      title={props.menu.title || props.menu.name || "New menu"}
       action={
         <Button
           type="button"
           variant="ghost"
           size="sm"
-          className="text-destructive hover:text-destructive"
-          onClick={onRemove}
+          class="text-destructive hover:text-destructive"
+          onClick={() => props.onRemove()}
         >
           <TrashIcon />
           Remove menu
@@ -172,15 +227,20 @@ function MenuEditor({
         control={
           <Input
             id={`${id}-name`}
-            value={menu.name}
-            onChange={(e) => onChange({ ...menu, name: e.target.value.toLowerCase() })}
+            value={props.menu.name}
+            onInput={(event) => {
+              const next = event.currentTarget.value.toLowerCase();
+              // The field shows what the draft took, even when that's what it had.
+              event.currentTarget.value = next;
+              props.onChange({ ...props.menu, name: next });
+            }}
             placeholder="notifications"
-            maxLength={32}
-            autoComplete="off"
-            spellCheck={false}
-            aria-invalid={invalid("name")}
+            maxlength={32}
+            autocomplete="off"
+            spellcheck="false"
+            aria-invalid={invalid("name") ? "true" : undefined}
             aria-describedby={`${id}-name-description`}
-            className="w-full sm:w-56"
+            class="w-full sm:w-56"
           />
         }
       />
@@ -192,23 +252,25 @@ function MenuEditor({
         control={
           <Input
             id={`${id}-title`}
-            value={menu.title}
-            onChange={(e) => onChange({ ...menu, title: e.target.value })}
+            value={props.menu.title}
+            onInput={(event) => props.onChange({ ...props.menu, title: event.currentTarget.value })}
             placeholder="Notifications"
-            maxLength={256}
-            aria-invalid={invalid("title")}
-            className="w-full sm:w-56"
+            maxlength={256}
+            aria-invalid={invalid("title") ? "true" : undefined}
+            class="w-full sm:w-56"
           />
         }
       />
       <SettingRow id={`${id}-description`} title="Description" description="Optional." problem={problem("description")}>
         <Textarea
           id={`${id}-description`}
-          value={menu.description ?? ""}
-          onChange={(e) => onChange({ ...withoutDescription, ...optional("description", e.target.value) })}
+          value={props.menu.description ?? ""}
+          onInput={(event) =>
+            props.onChange({ ...withoutDescription(), ...optional("description", event.currentTarget.value) })
+          }
           placeholder="Pick what you'd like to be pinged for."
-          maxLength={1000}
-          aria-invalid={invalid("description")}
+          maxlength={1000}
+          aria-invalid={invalid("description") ? "true" : undefined}
           aria-describedby={`${id}-description-description`}
         />
       </SettingRow>
@@ -218,8 +280,11 @@ function MenuEditor({
         wide
         problem={problem("mode")}
         control={
-          <Select value={menu.mode} onValueChange={(mode) => onChange({ ...menu, mode: mode as Menu["mode"] })}>
-            <SelectTrigger id={`${id}-mode`} className="w-full sm:w-56">
+          <Select
+            value={props.menu.mode}
+            onValueChange={(mode) => props.onChange({ ...props.menu, mode: mode as Menu["mode"] })}
+          >
+            <SelectTrigger id={`${id}-mode`} class="w-full sm:w-56">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -237,33 +302,36 @@ function MenuEditor({
         control={
           <ChannelSelect
             id={`${id}-channel`}
-            value={menu.channelId ?? DEFAULT_CHANNEL}
-            channels={setup.channels}
+            value={props.menu.channelId ?? DEFAULT_CHANNEL}
+            channels={props.setup.channels}
             withDefault
-            onChange={(channelId) => onChange(channelId === DEFAULT_CHANNEL ? withoutChannel : { ...menu, channelId })}
+            onChange={(channelId) =>
+              props.onChange(channelId === DEFAULT_CHANNEL ? withoutChannel() : { ...props.menu, channelId })
+            }
           />
         }
       />
       <SettingRow title="Roles" problem={problem("options")}>
-        <ul className="flex flex-col gap-3">
-          {menu.options.map((option, j) => (
-            <OptionRow
-              key={j}
-              option={option}
-              at={`${at}/options/${j}`}
-              setup={setup}
-              problems={problems}
-              onChange={(next) => setOption(j, next)}
-              onRemove={() => onChange({ ...menu, options: menu.options.filter((_, k) => k !== j) })}
-            />
-          ))}
+        <ul class="flex flex-col gap-3">
+          <For each={props.menu.options} keyed={false}>
+            {(option, j) => (
+              <OptionRow
+                option={option()}
+                at={`${props.at}/options/${j}`}
+                setup={props.setup}
+                problems={props.problems}
+                onChange={(next) => setOption(j, next)}
+                onRemove={() => props.onChange({ ...props.menu, options: props.menu.options.filter((_, k) => k !== j) })}
+              />
+            )}
+          </For>
         </ul>
         <Button
           type="button"
           variant="ghost"
-          className="-ml-2.5 self-start text-muted-foreground"
-          disabled={menu.options.length >= MAX_OPTIONS}
-          onClick={() => onChange({ ...menu, options: [...menu.options, emptyOption()] })}
+          class="-ml-2.5 self-start text-muted-foreground"
+          disabled={props.menu.options.length >= MAX_OPTIONS}
+          onClick={() => props.onChange({ ...props.menu, options: [...props.menu.options, emptyOption()] })}
         >
           <PlusIcon />
           Add role
@@ -273,14 +341,7 @@ function MenuEditor({
   );
 }
 
-function OptionRow({
-  option,
-  at,
-  setup,
-  problems,
-  onChange,
-  onRemove,
-}: {
+function OptionRow(props: {
   option: Option;
   at: string;
   setup: SectionProps["setup"];
@@ -288,59 +349,61 @@ function OptionRow({
   onChange: (option: Option) => void;
   onRemove: () => void;
 }) {
-  const id = useId();
-  const problem = (key: string) => problemAt(problems, `${at}/${key}`);
-  const invalid = (key: string) => (problem(key) ? true : undefined);
-  const known = setup.roles.some((r) => r.id === option.roleId);
-  const { description: _description, ...withoutDescription } = option;
+  const id = createUniqueId();
+  const problem = (key: string) => problemAt(props.problems, `${props.at}/${key}`);
+  const invalid = (key: string) => problem(key) !== undefined;
+  const known = () => props.setup.roles.some((r) => r.id === props.option.roleId);
 
   return (
-    <li className="grid gap-3 sm:grid-cols-[12rem_minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-start">
-      <Field data-invalid={invalid("emoji")}>
-        <FieldLabel htmlFor={`${id}-emoji`} className="sm:sr-only">
+    <li class="grid gap-3 sm:grid-cols-[12rem_minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-start">
+      <Field data-invalid={invalid("emoji") ? true : undefined}>
+        <FieldLabel for={`${id}-emoji`} class="sm:sr-only">
           Emoji
         </FieldLabel>
         <EmojiPicker
           id={`${id}-emoji`}
-          aria-invalid={invalid("emoji")}
-          value={option.emoji}
-          server={setup.emojis}
-          onChange={(emoji) => onChange({ ...option, emoji })}
+          aria-invalid={invalid("emoji") ? "true" : undefined}
+          value={props.option.emoji}
+          server={props.setup.emojis}
+          onChange={(emoji) => props.onChange({ ...props.option, emoji })}
         />
         <FieldError>{problem("emoji")}</FieldError>
       </Field>
 
-      <Field data-invalid={invalid("roleId")}>
-        <FieldLabel htmlFor={`${id}-role`} className="sm:sr-only">
+      <Field data-invalid={invalid("roleId") ? true : undefined}>
+        <FieldLabel for={`${id}-role`} class="sm:sr-only">
           Role
         </FieldLabel>
-        <Select value={option.roleId} onValueChange={(roleId) => onChange({ ...option, roleId })}>
-          <SelectTrigger id={`${id}-role`} className="w-full" aria-invalid={invalid("roleId")}>
+        <Select value={props.option.roleId} onValueChange={(roleId) => props.onChange({ ...props.option, roleId })}>
+          <SelectTrigger id={`${id}-role`} class="w-full" aria-invalid={invalid("roleId") ? "true" : undefined}>
             <SelectValue placeholder="Pick a role" />
           </SelectTrigger>
           <SelectContent>
-            {!known && option.roleId !== "" && <SelectItem value={option.roleId}>Unknown role</SelectItem>}
-            {setup.roles.map((role) => (
-              <SelectItem key={role.id} value={role.id}>
-                @{role.name}
-              </SelectItem>
-            ))}
+            <Show when={!known() && props.option.roleId !== ""}>
+              <SelectItem value={props.option.roleId}>Unknown role</SelectItem>
+            </Show>
+            <For each={props.setup.roles}>
+              {(role) => <SelectItem value={role.id}>@{role.name}</SelectItem>}
+            </For>
           </SelectContent>
         </Select>
         <FieldError>{problem("roleId")}</FieldError>
       </Field>
 
-      <Field data-invalid={invalid("description")}>
-        <FieldLabel htmlFor={`${id}-description`} className="sm:sr-only">
+      <Field data-invalid={invalid("description") ? true : undefined}>
+        <FieldLabel for={`${id}-description`} class="sm:sr-only">
           Description
         </FieldLabel>
         <Input
           id={`${id}-description`}
-          value={option.description ?? ""}
-          onChange={(e) => onChange({ ...withoutDescription, ...optional("description", e.target.value) })}
+          value={props.option.description ?? ""}
+          onInput={(event) => {
+            const { description: _description, ...withoutDescription } = props.option;
+            props.onChange({ ...withoutDescription, ...optional("description", event.currentTarget.value) });
+          }}
           placeholder="Optional, shown after the role"
-          maxLength={100}
-          aria-invalid={invalid("description")}
+          maxlength={100}
+          aria-invalid={invalid("description") ? "true" : undefined}
         />
         <FieldError>{problem("description")}</FieldError>
       </Field>
@@ -349,9 +412,9 @@ function OptionRow({
         type="button"
         variant="ghost"
         size="icon"
-        className="text-destructive hover:text-destructive max-sm:justify-self-end"
+        class="text-destructive hover:text-destructive max-sm:justify-self-end"
         aria-label="Remove role"
-        onClick={onRemove}
+        onClick={() => props.onRemove()}
       >
         <TrashIcon />
       </Button>
@@ -359,13 +422,7 @@ function OptionRow({
   );
 }
 
-function ChannelSelect({
-  id,
-  value,
-  channels,
-  withDefault = false,
-  onChange,
-}: {
+function ChannelSelect(props: {
   id: string;
   value: string;
   channels: SectionProps["setup"]["channels"];
@@ -373,20 +430,20 @@ function ChannelSelect({
   withDefault?: boolean;
   onChange: (channelId: string) => void;
 }) {
-  const known = value === DEFAULT_CHANNEL || channels.some((c) => c.id === value);
+  const known = () => props.value === DEFAULT_CHANNEL || props.channels.some((c) => c.id === props.value);
   return (
-    <Select value={value} onValueChange={onChange}>
-      <SelectTrigger id={id} className="w-full sm:w-56">
+    <Select value={props.value} onValueChange={(channelId) => props.onChange(channelId)}>
+      <SelectTrigger id={props.id} class="w-full sm:w-56">
         <SelectValue placeholder="Pick a channel" />
       </SelectTrigger>
       <SelectContent>
-        {withDefault && <SelectItem value={DEFAULT_CHANNEL}>Default channel</SelectItem>}
-        {!known && value !== "" && <SelectItem value={value}>A channel you can't see</SelectItem>}
-        {channels.map((c) => (
-          <SelectItem key={c.id} value={c.id}>
-            #{c.name}
-          </SelectItem>
-        ))}
+        <Show when={props.withDefault}>
+          <SelectItem value={DEFAULT_CHANNEL}>Default channel</SelectItem>
+        </Show>
+        <Show when={!known() && props.value !== ""}>
+          <SelectItem value={props.value}>A channel you can't see</SelectItem>
+        </Show>
+        <For each={props.channels}>{(channel) => <SelectItem value={channel.id}>#{channel.name}</SelectItem>}</For>
       </SelectContent>
     </Select>
   );

@@ -1,4 +1,5 @@
-import { type ChangeEvent, useId, useState } from "react";
+import { createMemo, createStore, createUniqueId, For, Show, snapshot } from "solid-js";
+import { cn } from "cn";
 import { SettingRow, SettingsGroup } from "@/components/settings";
 import { Input } from "@/components/ui/input";
 import { InputGroup, InputGroupAddon, InputGroupInput, InputGroupText } from "@/components/ui/input-group";
@@ -36,75 +37,106 @@ const POLLS_FIELDS = ["defaultHours", "maxOpenPerUser"];
 const unshown = (problems: Problems, path: string, fields: readonly string[]) =>
   problemsUnder(problems, path).filter((p) => !fields.some((key) => p.startsWith(`${path}/${key}: `)));
 
-export function ProposalsSection({ setup, settings }: SectionProps) {
+export function ProposalsSection(props: SectionProps) {
   const { save, busy, problems } = useSave("proposals and polls");
-  const saved = {
-    pollsChannelId: settings.pollsChannelId,
-    emoji: settings.emoji,
-    sticker: settings.sticker,
-    polls: settings.polls,
-  };
-  const [draft, setDraft] = useState(saved);
-  const id = useId();
+  const saved = () => ({
+    pollsChannelId: props.settings.pollsChannelId,
+    emoji: props.settings.emoji,
+    sticker: props.settings.sticker,
+    polls: props.settings.polls,
+  });
+  const [draft, setDraft] = createStore<{
+    pollsChannelId: string | undefined;
+    emoji: Proposal | undefined;
+    sticker: Proposal | undefined;
+    polls: Polls | undefined;
+  }>(
+    (d) => {
+      // Copies, since the draft is edited in place and these are the loaded settings.
+      d.pollsChannelId = props.settings.pollsChannelId;
+      d.emoji = structuredClone(props.settings.emoji);
+      d.sticker = structuredClone(props.settings.sticker);
+      d.polls = structuredClone(props.settings.polls);
+    },
+    { pollsChannelId: undefined, emoji: undefined, sticker: undefined, polls: undefined },
+  );
+  const id = createUniqueId();
 
-  const needsChannel = (draft.emoji || draft.sticker) && !draft.pollsChannelId;
-  const channelProblem = needsChannel ? "Proposals need a channel to vote in." : problemAt(problems, "/pollsChannelId");
-  const invalid =
-    needsChannel ||
-    [draft.emoji, draft.sticker].some((p) => p && proposalProblems(p).length > 0) ||
-    (draft.polls !== undefined && pollsProblems(draft.polls).length > 0);
-  const known = new Set(setup.channels.map((c) => c.id));
+  const needsChannel = createMemo(
+    () => (draft.emoji !== undefined || draft.sticker !== undefined) && !draft.pollsChannelId,
+  );
+  const channelProblem = createMemo(() =>
+    needsChannel() ? "Proposals need a channel to vote in." : problemAt(problems(), "/pollsChannelId"),
+  );
+  const invalid = createMemo(
+    () =>
+      needsChannel() ||
+      [draft.emoji, draft.sticker].some((proposal) => proposal !== undefined && proposalProblems(proposal).length > 0) ||
+      (draft.polls !== undefined && pollsProblems(draft.polls).length > 0),
+  );
+  const known = createMemo(() => new Set(props.setup.channels.map((c) => c.id)));
 
   return (
     <SettingsForm
-      dirty={differs(draft, saved)}
-      busy={busy}
+      dirty={differs(draft, saved())}
+      busy={busy()}
       problems={[
-        ...unshown(problems, "/emoji", PROPOSAL_FIELDS),
-        ...unshown(problems, "/sticker", PROPOSAL_FIELDS),
-        ...unshown(problems, "/polls", POLLS_FIELDS),
+        ...unshown(problems(), "/emoji", PROPOSAL_FIELDS),
+        ...unshown(problems(), "/sticker", PROPOSAL_FIELDS),
+        ...unshown(problems(), "/polls", POLLS_FIELDS),
       ]}
       onSave={() => {
-        if (invalid) return;
+        if (invalid()) return;
         save({
           pollsChannelId: draft.pollsChannelId ?? null,
-          emoji: draft.emoji ?? null,
-          sticker: draft.sticker ?? null,
-          polls: draft.polls ?? null,
+          emoji: draft.emoji === undefined ? null : snapshot(draft.emoji),
+          sticker: draft.sticker === undefined ? null : snapshot(draft.sticker),
+          polls: draft.polls === undefined ? null : snapshot(draft.polls),
         });
       }}
-      onReset={() => setDraft(saved)}
+      onReset={() =>
+        setDraft((d) => {
+          d.pollsChannelId = props.settings.pollsChannelId;
+          d.emoji = props.settings.emoji;
+          d.sticker = props.settings.sticker;
+          d.polls = props.settings.polls;
+        })
+      }
     >
       <SettingsGroup title="Voting">
         <SettingRow
           id={`${id}-channel`}
           title="Polls channel"
           wide
-          problem={channelProblem}
+          problem={channelProblem()}
           control={
             <Select
               value={draft.pollsChannelId ?? NO_CHANNEL}
               onValueChange={(value) =>
-                setDraft((d) => ({ ...d, pollsChannelId: value === NO_CHANNEL ? undefined : value }))
+                setDraft((d) => {
+                  d.pollsChannelId = value === NO_CHANNEL ? undefined : value;
+                })
               }
             >
               <SelectTrigger
                 id={`${id}-channel`}
-                className="w-full sm:w-56"
-                aria-invalid={channelProblem ? true : undefined}
+                class="w-full sm:w-56"
+                aria-invalid={channelProblem() ? "true" : undefined}
               >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value={NO_CHANNEL}>None</SelectItem>
-                {draft.pollsChannelId && !known.has(draft.pollsChannelId) && (
-                  <SelectItem value={draft.pollsChannelId}>A channel the bot can't see</SelectItem>
-                )}
-                {setup.channels.map((c) => (
-                  <SelectItem key={c.id} value={c.id}>
-                    #{c.name}
-                  </SelectItem>
-                ))}
+                <Show when={draft.pollsChannelId}>
+                  {(channelId) => (
+                    <Show when={!known().has(channelId())}>
+                      <SelectItem value={channelId()}>A channel the bot can't see</SelectItem>
+                    </Show>
+                  )}
+                </Show>
+                <For each={props.setup.channels}>
+                  {(channel) => <SelectItem value={channel.id}>#{channel.name}</SelectItem>}
+                </For>
               </SelectContent>
             </Select>
           }
@@ -116,18 +148,34 @@ export function ProposalsSection({ setup, settings }: SectionProps) {
         label="Members can propose emoji"
         path="/emoji"
         value={draft.emoji}
-        problems={problems}
-        onChange={(emoji) => setDraft((d) => ({ ...d, emoji }))}
+        problems={problems()}
+        onChange={(emoji) =>
+          setDraft((d) => {
+            d.emoji = emoji;
+          })
+        }
       />
       <ProposalGroup
         title="Sticker proposals"
         label="Members can propose stickers"
         path="/sticker"
         value={draft.sticker}
-        problems={problems}
-        onChange={(sticker) => setDraft((d) => ({ ...d, sticker }))}
+        problems={problems()}
+        onChange={(sticker) =>
+          setDraft((d) => {
+            d.sticker = sticker;
+          })
+        }
       />
-      <PollsGroup value={draft.polls} problems={problems} onChange={(polls) => setDraft((d) => ({ ...d, polls }))} />
+      <PollsGroup
+        value={draft.polls}
+        problems={problems()}
+        onChange={(polls) =>
+          setDraft((d) => {
+            d.polls = polls;
+          })
+        }
+      />
     </SettingsForm>
   );
 }
@@ -149,14 +197,7 @@ function pollsProblems(p: Polls): string[] {
   ].filter((key): key is string => key !== false);
 }
 
-function ProposalGroup({
-  title,
-  label,
-  path,
-  value,
-  problems,
-  onChange,
-}: {
+function ProposalGroup(props: {
   title: string;
   label: string;
   path: string;
@@ -164,85 +205,87 @@ function ProposalGroup({
   problems: Problems;
   onChange: (value: Proposal | undefined) => void;
 }) {
-  const id = useId();
-  const local = value ? proposalProblems(value) : [];
+  const id = createUniqueId();
+  const local = createMemo(() => (props.value ? proposalProblems(props.value) : []));
   const problem = (key: string, message: string) =>
-    local.includes(key) ? message : problemAt(problems, `${path}/${key}`);
-  const set = (change: Partial<Proposal>) => value && onChange({ ...value, ...change });
+    local().includes(key) ? message : problemAt(props.problems, `${props.path}/${key}`);
+  const set = (change: Partial<Proposal>) => {
+    if (props.value) props.onChange({ ...props.value, ...change });
+  };
 
   return (
-    <SettingsGroup title={title}>
+    <SettingsGroup title={props.title}>
       <SettingRow
         id={`${id}-on`}
-        title={label}
+        title={props.label}
         control={
           <Switch
             id={`${id}-on`}
-            checked={value !== undefined}
-            onCheckedChange={(on) => onChange(on ? PROPOSAL_DEFAULTS : undefined)}
+            checked={props.value !== undefined}
+            onCheckedChange={(on) => props.onChange(on ? PROPOSAL_DEFAULTS : undefined)}
           />
         }
       />
-      {value && (
-        <>
-          <NumberRow
-            id={`${id}-hours`}
-            title="Voting time"
-            unit="hours"
-            value={value.votingHours}
-            min={1}
-            onChange={(votingHours) => set({ votingHours })}
-            problem={problem("votingHours", "More than 0 hours.")}
-          />
-          <NumberRow
-            id={`${id}-open`}
-            title="Open proposals per member"
-            value={value.maxOpenPerUser}
-            min={1}
-            onChange={(maxOpenPerUser) => set({ maxOpenPerUser })}
-            problem={problem("maxOpenPerUser", "A whole number, 1 or more.")}
-          />
-          <NumberRow
-            id={`${id}-size`}
-            title="Largest upload"
-            description="The instance's limit, 512 KiB by default."
-            unit="KiB"
-            value={value.maxImageBytes / 1024}
-            min={1}
-            onChange={(kib) => set({ maxImageBytes: Math.round(kib * 1024) })}
-            problem={problem("maxImageBytes", "1 KiB or more.")}
-          />
-          <NumberRow
-            id={`${id}-threshold`}
-            title="Votes needed"
-            description="Of members who can see the polls channel. It also needs more ✅ than ❌."
-            unit="%"
-            value={Math.round(value.threshold * 1000) / 10}
-            min={1}
-            max={100}
-            onChange={(percent) => set({ threshold: percent / 100 })}
-            problem={problem("threshold", "More than 0 and at most 100 percent.")}
-          />
-        </>
-      )}
+      <Show when={props.value}>
+        {(value) => (
+          <>
+            <NumberRow
+              id={`${id}-hours`}
+              title="Voting time"
+              unit="hours"
+              value={value().votingHours}
+              min={1}
+              onChange={(votingHours) => set({ votingHours })}
+              problem={problem("votingHours", "More than 0 hours.")}
+            />
+            <NumberRow
+              id={`${id}-open`}
+              title="Open proposals per member"
+              value={value().maxOpenPerUser}
+              min={1}
+              onChange={(maxOpenPerUser) => set({ maxOpenPerUser })}
+              problem={problem("maxOpenPerUser", "A whole number, 1 or more.")}
+            />
+            <NumberRow
+              id={`${id}-size`}
+              title="Largest upload"
+              description="The instance's limit, 512 KiB by default."
+              unit="KiB"
+              value={value().maxImageBytes / 1024}
+              min={1}
+              onChange={(kib) => set({ maxImageBytes: Math.round(kib * 1024) })}
+              problem={problem("maxImageBytes", "1 KiB or more.")}
+            />
+            <NumberRow
+              id={`${id}-threshold`}
+              title="Votes needed"
+              description="Of members who can see the polls channel. It also needs more ✅ than ❌."
+              unit="%"
+              value={Math.round(value().threshold * 1000) / 10}
+              min={1}
+              max={100}
+              onChange={(percent) => set({ threshold: percent / 100 })}
+              problem={problem("threshold", "More than 0 and at most 100 percent.")}
+            />
+          </>
+        )}
+      </Show>
     </SettingsGroup>
   );
 }
 
-function PollsGroup({
-  value,
-  problems,
-  onChange,
-}: {
+function PollsGroup(props: {
   value: Polls | undefined;
   problems: Problems;
   onChange: (value: Polls | undefined) => void;
 }) {
-  const id = useId();
-  const local = value ? pollsProblems(value) : [];
+  const id = createUniqueId();
+  const local = createMemo(() => (props.value ? pollsProblems(props.value) : []));
   const problem = (key: string, message: string) =>
-    local.includes(key) ? message : problemAt(problems, `/polls/${key}`);
-  const set = (change: Partial<Polls>) => value && onChange({ ...value, ...change });
+    local().includes(key) ? message : problemAt(props.problems, `/polls/${key}`);
+  const set = (change: Partial<Polls>) => {
+    if (props.value) props.onChange({ ...props.value, ...change });
+  };
 
   return (
     <SettingsGroup title="Polls">
@@ -252,49 +295,41 @@ function PollsGroup({
         control={
           <Switch
             id={`${id}-on`}
-            checked={value !== undefined}
-            onCheckedChange={(on) => onChange(on ? POLLS_DEFAULTS : undefined)}
+            checked={props.value !== undefined}
+            onCheckedChange={(on) => props.onChange(on ? POLLS_DEFAULTS : undefined)}
           />
         }
       />
-      {value && (
-        <>
-          <NumberRow
-            id={`${id}-hours`}
-            title="Default length"
-            description="For polls started without one. 672 at most."
-            unit="hours"
-            value={value.defaultHours}
-            min={1}
-            max={672}
-            onChange={(defaultHours) => set({ defaultHours })}
-            problem={problem("defaultHours", "More than 0 and at most 672 hours.")}
-          />
-          <NumberRow
-            id={`${id}-open`}
-            title="Open polls per member"
-            value={value.maxOpenPerUser}
-            min={1}
-            onChange={(maxOpenPerUser) => set({ maxOpenPerUser })}
-            problem={problem("maxOpenPerUser", "A whole number, 1 or more.")}
-          />
-        </>
-      )}
+      <Show when={props.value}>
+        {(value) => (
+          <>
+            <NumberRow
+              id={`${id}-hours`}
+              title="Default length"
+              description="For polls started without one. 672 at most."
+              unit="hours"
+              value={value().defaultHours}
+              min={1}
+              max={672}
+              onChange={(defaultHours) => set({ defaultHours })}
+              problem={problem("defaultHours", "More than 0 and at most 672 hours.")}
+            />
+            <NumberRow
+              id={`${id}-open`}
+              title="Open polls per member"
+              value={value().maxOpenPerUser}
+              min={1}
+              onChange={(maxOpenPerUser) => set({ maxOpenPerUser })}
+              problem={problem("maxOpenPerUser", "A whole number, 1 or more.")}
+            />
+          </>
+        )}
+      </Show>
     </SettingsGroup>
   );
 }
 
-function NumberRow({
-  id,
-  title,
-  description,
-  unit,
-  value,
-  min,
-  max,
-  onChange,
-  problem,
-}: {
+function NumberRow(props: {
   id: string;
   title: string;
   description?: string;
@@ -305,35 +340,35 @@ function NumberRow({
   onChange: (value: number) => void;
   problem: string | undefined;
 }) {
-  const props = {
-    id,
-    type: "number",
-    inputMode: "decimal",
-    min,
-    max,
-    value: numberValue(value),
-    onChange: (e: ChangeEvent<HTMLInputElement>) => onChange(e.target.valueAsNumber),
-    "aria-invalid": problem ? true : undefined,
-    "aria-describedby": `${id}-description`,
-    // Without the spinner buttons, which crowd the number in a field this narrow.
-    className: "text-right tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none",
-  } as const;
+  const field = () => ({
+    id: props.id,
+    type: "number" as const,
+    inputmode: "decimal" as const,
+    min: props.min,
+    max: props.max,
+    value: numberValue(props.value),
+    onInput: (event: InputEvent) => props.onChange((event.currentTarget as HTMLInputElement).valueAsNumber),
+    "aria-invalid": props.problem ? ("true" as const) : undefined,
+    "aria-describedby": `${props.id}-description`,
+  });
+  // Without the spinner buttons, which crowd the number in a field this narrow.
+  const inputClass = "text-right tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none";
   return (
     <SettingRow
-      id={id}
-      title={title}
-      description={description}
-      problem={problem}
+      id={props.id}
+      title={props.title}
+      description={props.description}
+      problem={props.problem}
       control={
-        unit ? (
-          <InputGroup className="w-32">
-            <InputGroupInput {...props} />
+        props.unit ? (
+          <InputGroup class="w-32">
+            <InputGroupInput {...field()} class={inputClass} />
             <InputGroupAddon align="inline-end">
-              <InputGroupText>{unit}</InputGroupText>
+              <InputGroupText>{props.unit}</InputGroupText>
             </InputGroupAddon>
           </InputGroup>
         ) : (
-          <Input {...props} className={`w-32 ${props.className}`} />
+          <Input {...field()} class={cn("w-32", inputClass)} />
         )
       }
     />

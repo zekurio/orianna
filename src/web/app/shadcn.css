@@ -1,6 +1,6 @@
-/* shadcn/ui's Tailwind variants and keyframes, from shadcn@4.23.0 (dist/tailwind.css).
-   Kept here so the shadcn CLI doesn't have to be a runtime dependency.
-   Take a fresh copy when updating components. */
+/* shadcn/ui's Tailwind variants and keyframes, from shadcn@4.23.0
+   (dist/tailwind.css). The components in components/ui started out as
+   shadcn's and kept its classes, which use these. */
 
 @theme inline {
   @keyframes accordion-down {

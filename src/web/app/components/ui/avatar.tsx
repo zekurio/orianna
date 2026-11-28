@@ -1,102 +1,97 @@
-import * as React from "react"
-import { cn } from "cn"
-import { Avatar as AvatarPrimitive } from "radix-ui"
+import type { ComponentProps } from "@solidjs/web";
+import { Avatar as AvatarPrimitive, AvatarFallback as AvatarPrimitiveFallback, AvatarImage as AvatarPrimitiveImage } from "@ui-sdk/solid/avatar";
+import { omit } from "solid-js";
+import { cn } from "cn";
 
-function Avatar({
-  className,
-  size = "default",
-  ...props
-}: React.ComponentProps<typeof AvatarPrimitive.Root> & {
-  size?: "default" | "sm" | "lg"
-}) {
+/** A box for an image and the fallback that shows until it loads. */
+type AvatarProps = ComponentProps<typeof AvatarPrimitive> & {
+  class?: string;
+  size?: "default" | "sm" | "lg";
+};
+
+function Avatar(props: AvatarProps) {
+  const rest = omit(props, "class", "size");
   return (
-    <AvatarPrimitive.Root
+    <AvatarPrimitive
       data-slot="avatar"
-      data-size={size}
-      className={cn(
+      data-size={props.size ?? "default"}
+      class={cn(
         "group/avatar relative flex size-8 shrink-0 rounded-full select-none after:absolute after:inset-0 after:rounded-full after:border after:border-border after:mix-blend-darken data-[size=lg]:size-10 data-[size=sm]:size-6 dark:after:mix-blend-lighten",
-        className
+        props.class,
       )}
-      {...props}
+      {...rest}
     />
-  )
+  );
 }
 
-function AvatarImage({
-  className,
-  ...props
-}: React.ComponentProps<typeof AvatarPrimitive.Image>) {
+function AvatarImage(props: ComponentProps<typeof AvatarPrimitiveImage> & { class?: string }) {
+  const rest = omit(props, "class");
   return (
-    <AvatarPrimitive.Image
+    <AvatarPrimitiveImage
       data-slot="avatar-image"
-      className={cn(
-        "aspect-square size-full rounded-full object-cover",
-        className
-      )}
-      {...props}
+      class={cn("aspect-square size-full rounded-full object-cover", props.class)}
+      {...rest}
     />
-  )
+  );
 }
 
-function AvatarFallback({
-  className,
-  ...props
-}: React.ComponentProps<typeof AvatarPrimitive.Fallback>) {
+function AvatarFallback(props: ComponentProps<typeof AvatarPrimitiveFallback> & { class?: string }) {
+  const rest = omit(props, "class");
   return (
-    <AvatarPrimitive.Fallback
+    <AvatarPrimitiveFallback
       data-slot="avatar-fallback"
-      className={cn(
+      class={cn(
         "flex size-full items-center justify-center rounded-full bg-muted text-sm text-muted-foreground group-data-[size=sm]/avatar:text-xs",
-        className
+        props.class,
       )}
-      {...props}
+      {...rest}
     />
-  )
+  );
 }
 
-function AvatarBadge({ className, ...props }: React.ComponentProps<"span">) {
+function AvatarBadge(props: ComponentProps<"span"> & { class?: string }) {
+  const rest = omit(props, "class");
   return (
     <span
       data-slot="avatar-badge"
-      className={cn(
+      class={cn(
         "absolute right-0 bottom-0 z-10 inline-flex items-center justify-center rounded-full bg-primary text-primary-foreground bg-blend-color ring-2 ring-background select-none",
         "group-data-[size=sm]/avatar:size-2 group-data-[size=sm]/avatar:[&>svg]:hidden",
         "group-data-[size=default]/avatar:size-2.5 group-data-[size=default]/avatar:[&>svg]:size-2",
         "group-data-[size=lg]/avatar:size-3 group-data-[size=lg]/avatar:[&>svg]:size-2",
-        className
+        props.class,
       )}
-      {...props}
+      {...rest}
     />
-  )
+  );
 }
 
-function AvatarGroup({ className, ...props }: React.ComponentProps<"div">) {
+function AvatarGroup(props: ComponentProps<"div"> & { class?: string }) {
+  const rest = omit(props, "class");
   return (
     <div
       data-slot="avatar-group"
-      className={cn(
+      class={cn(
         "group/avatar-group flex -space-x-2 *:data-[slot=avatar]:ring-2 *:data-[slot=avatar]:ring-background",
-        className
+        props.class,
       )}
-      {...props}
+      {...rest}
     />
-  )
+  );
 }
 
-function AvatarGroupCount({
-  className,
-  ...props
-}: React.ComponentProps<"div">) {
+function AvatarGroupCount(props: ComponentProps<"div"> & { class?: string }) {
+  const rest = omit(props, "class");
   return (
     <div
       data-slot="avatar-group-count"
-      className={cn(
+      class={cn(
         "relative flex size-8 shrink-0 items-center justify-center rounded-full bg-muted text-sm text-muted-foreground ring-2 ring-background group-has-data-[size=lg]/avatar-group:size-10 group-has-data-[size=sm]/avatar-group:size-6 [&>svg]:size-4 group-has-data-[size=lg]/avatar-group:[&>svg]:size-5 group-has-data-[size=sm]/avatar-group:[&>svg]:size-3",
-        className
+        props.class,
       )}
-      {...props}
+      {...rest}
     />
-  )
+  );
 }
 
 export {
@@ -106,4 +101,4 @@ export {
   AvatarGroup,
   AvatarGroupCount,
   AvatarBadge,
-}
+};

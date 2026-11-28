@@ -1,11 +1,11 @@
-import { useAtomSet, useAtomValue } from "@effect/atom-react";
-import { DownloadSimpleIcon, UploadSimpleIcon } from "@phosphor-icons/react";
+import type { JSX } from "@solidjs/web";
 import { Cause, Exit } from "effect";
 import { AsyncResult } from "effect/reactivity";
-import { type ChangeEvent, type ReactNode, useRef, useState } from "react";
-import { toast } from "sonner";
+import { createSignal, For, Repeat, Show } from "solid-js";
+import { DownloadSimpleIcon, UploadSimpleIcon } from "@/components/icons";
 import { Placeholder, TextSkeleton } from "@/components/loading";
 import { Problem } from "@/components/Problem";
+import { SettingsGroup } from "@/components/settings";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -18,10 +18,11 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { SettingsGroup } from "@/components/settings";
 import { Spinner } from "@/components/ui/spinner";
+import { toast } from "@/components/ui/toast";
 import type { SettingsChangeInfo } from "../../rpc.ts";
 import { Api, failureMessage, KARMA_KEYS } from "../api.ts";
+import { useAtomSet, useAtomValue } from "../atoms.ts";
 import { useGuild } from "../guild.tsx";
 import { ADMIN_KEYS, type SectionProps } from "./shared.tsx";
 
@@ -31,10 +32,10 @@ import { ADMIN_KEYS, type SectionProps } from "./shared.tsx";
 /** The settings file, as large as `!settings import` takes. */
 const MAX_FILE_BYTES = 1024 * 1024;
 
-export function HistorySection({ settings }: SectionProps) {
-  const file = useSettingsFile(settings);
+export function HistorySection(props: SectionProps) {
+  const file = useSettingsFile(() => props.settings);
   return (
-    <div className="flex flex-col gap-4">
+    <div class="flex flex-col gap-4">
       <ChangeLog action={file.buttons} />
       {file.problems}
       {file.dialog}
@@ -43,16 +44,16 @@ export function HistorySection({ settings }: SectionProps) {
 }
 
 /** Exporting and importing the settings file: its buttons, its problems, and the dialog that asks first. */
-function useSettingsFile(settings: SectionProps["settings"]) {
-  const { id: guildId } = useGuild();
+function useSettingsFile(settings: () => SectionProps["settings"]) {
+  const guild = useGuild();
   const importSettings = useAtomSet(Api.mutation("importSettings"), { mode: "promiseExit" });
-  const input = useRef<HTMLInputElement>(null);
-  const [pending, setPending] = useState<{ name: string; document: unknown }>();
-  const [busy, setBusy] = useState(false);
-  const [problems, setProblems] = useState<readonly string[]>([]);
+  let input: HTMLInputElement | undefined;
+  const [pending, setPending] = createSignal<{ name: string; document: unknown }>();
+  const [busy, setBusy] = createSignal(false);
+  const [problems, setProblems] = createSignal<readonly string[]>([]);
 
   const exportFile = () => {
-    const blob = new Blob([`${JSON.stringify(settings, null, 2)}\n`], { type: "application/json" });
+    const blob = new Blob([`${JSON.stringify(settings(), null, 2)}\n`], { type: "application/json" });
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
     link.download = "settings.json";
@@ -60,9 +61,9 @@ function useSettingsFile(settings: SectionProps["settings"]) {
     URL.revokeObjectURL(link.href);
   };
 
-  const pick = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    event.target.value = "";
+  const pick = async (event: Event & { currentTarget: HTMLInputElement }) => {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
     if (!file) return;
     if (file.size > MAX_FILE_BYTES) return toast.error("That file is over 1 MiB.");
     try {
@@ -73,10 +74,11 @@ function useSettingsFile(settings: SectionProps["settings"]) {
   };
 
   const confirm = async () => {
-    if (!pending) return;
+    const current = pending();
+    if (!current) return;
     setBusy(true);
     const exit = await importSettings({
-      payload: { guildId, document: pending.document },
+      payload: { guildId: guild().id, document: current.document },
       reactivityKeys: [...ADMIN_KEYS, "session", ...KARMA_KEYS],
     });
     setBusy(false);
@@ -100,26 +102,37 @@ function useSettingsFile(settings: SectionProps["settings"]) {
 
   return {
     buttons: (
-      <div className="flex gap-2">
+      <div class="flex gap-2">
         <Button variant="outline" size="sm" onClick={exportFile}>
           <DownloadSimpleIcon />
           Export
         </Button>
-        <Button variant="outline" size="sm" onClick={() => input.current?.click()} disabled={busy}>
-          {busy ? <Spinner /> : <UploadSimpleIcon />}
+        <Button variant="outline" size="sm" onClick={() => input?.click()} disabled={busy()}>
+          <Show when={busy()} fallback={<UploadSimpleIcon />}>
+            <Spinner />
+          </Show>
           Import…
         </Button>
-        <input ref={input} type="file" accept="application/json,.json" className="hidden" onChange={pick} />
+        <input ref={input} type="file" accept="application/json,.json" class="hidden" onChange={pick} />
       </div>
     ),
-    problems: problems.length > 0 && <Problem message={problems.join("\n")} />,
+    problems: (
+      <Show when={problems().length > 0}>
+        <Problem message={problems().join("\n")} />
+      </Show>
+    ),
     dialog: (
-      <AlertDialog open={pending !== undefined} onOpenChange={(open) => !open && setPending(undefined)}>
+      <AlertDialog
+        open={pending() !== undefined}
+        onOpenChange={(open) => {
+          if (!open) setPending(undefined);
+        }}
+      >
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Replace all bot settings?</AlertDialogTitle>
             <AlertDialogDescription>
-              Features {pending?.name} leaves out are turned off. Nothing changes if the file has problems.
+              Features {pending()?.name} leaves out are turned off. Nothing changes if the file has problems.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -137,52 +150,61 @@ function useSettingsFile(settings: SectionProps["settings"]) {
 
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 
-function ChangeLog({ action }: { action: ReactNode }) {
-  const log = useAtomValue(Api.query("settingsLog", { guildId: useGuild().id }, { reactivityKeys: ADMIN_KEYS }));
-  return AsyncResult.matchWithError(log, {
-    onInitial: () => (
-      <SettingsGroup title="History" action={action}>
-        <Placeholder label="Loading the history" className="divide-y">
-          {Array.from({ length: 4 }, (_, i) => (
-            <div key={i} className="flex items-center justify-between gap-3 px-4 py-3.5 sm:px-5">
-              <TextSkeleton className={i % 2 ? "w-40" : "w-56"} />
-              <TextSkeleton className="w-32" />
-            </div>
-          ))}
-        </Placeholder>
-      </SettingsGroup>
-    ),
-    onError: (error) => <Problem message={error._tag === "Refused" ? error.message : undefined} />,
-    onDefect: () => <Problem />,
-    onSuccess: ({ value }) => (
-      <SettingsGroup title="History" action={action}>
-        <ol className="divide-y">
-          {value.map((change) => (
-            <ChangeRow key={change.at} change={change} />
-          ))}
-        </ol>
-      </SettingsGroup>
-    ),
-  });
+function ChangeLog(props: { action: JSX.Element }) {
+  const guild = useGuild();
+  const log = useAtomValue(() => Api.query("settingsLog", { guildId: guild().id }, { reactivityKeys: ADMIN_KEYS }));
+  return (
+    <>
+      {AsyncResult.matchWithError(log(), {
+        onInitial: () => (
+          <SettingsGroup title="History" action={props.action}>
+            <Placeholder label="Loading the history" class="divide-y">
+              <Repeat count={4}>
+                {(i) => (
+                  <div class="flex items-center justify-between gap-3 px-4 py-3.5 sm:px-5">
+                    <TextSkeleton class={i % 2 ? "w-40" : "w-56"} />
+                    <TextSkeleton class="w-32" />
+                  </div>
+                )}
+              </Repeat>
+            </Placeholder>
+          </SettingsGroup>
+        ),
+        onError: (error) => <Problem message={error._tag === "Refused" ? error.message : undefined} />,
+        onDefect: () => <Problem />,
+        onSuccess: ({ value }) => (
+          <SettingsGroup title="History" action={props.action}>
+            <ol class="divide-y">
+              <For each={value}>{(change) => <ChangeRow change={change} />}</For>
+            </ol>
+          </SettingsGroup>
+        ),
+      })}
+    </>
+  );
 }
 
-function ChangeRow({ change }: { change: SettingsChangeInfo }) {
-  const who =
-    change.source === "defaults" ? "Set to the defaults when the bot joined" : `${change.by?.name ?? "A member"} changed`;
+function ChangeRow(props: { change: SettingsChangeInfo }) {
+  const who = () =>
+    props.change.source === "defaults"
+      ? "Set to the defaults when the bot joined"
+      : `${props.change.by?.name ?? "A member"} changed`;
   return (
-    <li className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-3 sm:px-5">
-      <span>{who}</span>
-      {change.source === "command" && (
-        <span className="flex flex-wrap gap-1.5">
-          {change.sections.map((section) => (
-            <Badge key={section} variant="outline" className="font-mono">
-              {section}
-            </Badge>
-          ))}
+    <li class="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-3 sm:px-5">
+      <span>{who()}</span>
+      <Show when={props.change.source === "command"}>
+        <span class="flex flex-wrap gap-1.5">
+          <For each={props.change.sections}>
+            {(section) => (
+              <Badge variant="outline" class="font-mono">
+                {section}
+              </Badge>
+            )}
+          </For>
         </span>
-      )}
-      <time dateTime={new Date(change.at).toISOString()} className="ml-auto text-sm text-muted-foreground tabular-nums">
-        {dateFormat.format(change.at)}
+      </Show>
+      <time datetime={new Date(props.change.at).toISOString()} class="ml-auto text-sm text-muted-foreground tabular-nums">
+        {dateFormat.format(props.change.at)}
       </time>
     </li>
   );
