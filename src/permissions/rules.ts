@@ -20,12 +20,15 @@ export const PERMISSIONS = [
   "polls.create",
   "polls.end-any",
   "karma.config",
+  "soundboard.play",
+  "soundboard.add",
+  "soundboard.manage",
 ] as const;
 
 export type Permission = (typeof PERMISSIONS)[number];
 
 /** Named after the settings section that turns the feature on. */
-export type PermissionGroup = "emoji" | "sticker" | "polls" | "karma";
+export type PermissionGroup = "emoji" | "sticker" | "polls" | "karma" | "soundboard";
 
 export function groupOf(permission: Permission): PermissionGroup {
   return permission.slice(0, permission.indexOf(".")) as PermissionGroup;
@@ -52,9 +55,10 @@ export function ruleProblem(rule: string): string | undefined {
 
 /**
  * Members with Manage Expressions can add and delete emojis and stickers in the
- * client anyway. Role rules can still take these away.
+ * client anyway, and sounds are expressions too. Role rules can still take
+ * these away.
  */
-const MANAGE_EXPRESSIONS_RULES = ["+emoji.*", "+sticker.*"];
+const MANAGE_EXPRESSIONS_RULES = ["+emoji.*", "+sticker.*", "+soundboard.*"];
 
 /** Where a rule comes from, to explain a decision. */
 export type RuleSource =

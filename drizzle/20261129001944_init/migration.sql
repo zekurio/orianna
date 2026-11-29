@@ -95,6 +95,19 @@ CREATE TABLE `settings_changes` (
 	`after` text NOT NULL
 );
 --> statement-breakpoint
+CREATE TABLE `sounds` (
+	`id` integer PRIMARY KEY AUTOINCREMENT,
+	`guild_id` text NOT NULL,
+	`name` text NOT NULL,
+	`emoji` text,
+	`audio` blob NOT NULL,
+	`duration_ms` integer NOT NULL,
+	`peaks` text NOT NULL,
+	`added_by` text NOT NULL,
+	`added_at` integer NOT NULL,
+	`plays` integer DEFAULT 0 NOT NULL
+);
+--> statement-breakpoint
 CREATE TABLE `votes` (
 	`poll_id` integer NOT NULL,
 	`user_id` text NOT NULL,
@@ -121,4 +134,5 @@ CREATE INDEX `proposals_guild_id_type_status_idx` ON `proposals` (`guild_id`,`ty
 CREATE INDEX `role_menu_reactions_guild_id_user_id_idx` ON `role_menu_reactions` (`guild_id`,`user_id`);--> statement-breakpoint
 CREATE UNIQUE INDEX `role_menus_message_id_idx` ON `role_menus` (`message_id`);--> statement-breakpoint
 CREATE INDEX `settings_changes_guild_id_idx` ON `settings_changes` (`guild_id`);--> statement-breakpoint
+CREATE UNIQUE INDEX `sounds_guild_id_name_idx` ON `sounds` (`guild_id`,`name`);--> statement-breakpoint
 CREATE INDEX `web_sessions_expires_at_idx` ON `web_sessions` (`expires_at`);

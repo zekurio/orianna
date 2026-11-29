@@ -16,20 +16,28 @@ const ICONS = [
   "check-circle",
   "check-square",
   "clock-counter-clockwise",
+  "dots-three",
   "download-simple",
   "floppy-disk",
   "gear-six",
+  "headphones",
   "info",
   "key",
   "list-checks",
   "magnifying-glass",
+  "music-notes",
+  "pencil-simple",
+  "play",
   "plus",
   "prohibit",
   "shield-star",
   "sign-in",
   "sign-out",
   "smiley",
+  "speaker-high",
+  "speaker-slash",
   "spinner",
+  "stop",
   "thumbs-up",
   "trash",
   "upload-simple",
@@ -37,12 +45,13 @@ const ICONS = [
   "users-three",
   "warning",
   "warning-circle",
+  "waveform",
   "x",
   "x-circle",
 ];
 
 /** Icons that also come filled, like the current tab's (Header.tsx). */
-const FILLED = new Set(["book-open-text", "shield-star", "thumbs-up"]);
+const FILLED = new Set(["book-open-text", "shield-star", "speaker-high", "thumbs-up"]);
 
 const root = `${import.meta.dir}/..`;
 const assets = `${root}/node_modules/@phosphor-icons/core/assets`;

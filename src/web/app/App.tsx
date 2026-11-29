@@ -12,6 +12,7 @@ import { KarmaPage } from "./Karma.tsx";
 import { NoGuildsPage, NotFoundPage, ProfilePage } from "./pages.tsx";
 import { navigate, usePath } from "./router.tsx";
 import { SignIn } from "./SignIn.tsx";
+import { SoundsPage } from "./sounds/SoundsPage.tsx";
 import { cn } from "cn";
 import { ArrowClockwiseIcon } from "@/components/icons";
 import { Placeholder, SettingsGroupSkeleton } from "@/components/loading";
@@ -190,6 +191,9 @@ function Page(props: { path: string }) {
               </Match>
               <Match when={page() === "/karma"}>
                 <KarmaPage />
+              </Match>
+              <Match when={page() === "/sounds"}>
+                <SoundsPage />
               </Match>
               <Match when={page() === "/commands"}>
                 <CommandsPage />

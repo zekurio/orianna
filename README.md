@@ -11,10 +11,13 @@ settings, which start at the defaults.
 - Role menus give a role to whoever reacts to a message.
 - Members give each other karma by reacting to messages, as on shinpuru.
   Rules can hand out roles at a value.
+- A soundboard: members add short sounds from any audio file, and the bot
+  plays them in the voice channel they're in, with `!sound` or a click on
+  the web interface.
 - Permission rules decide who may run which command.
 - Members sign in to a web interface with their Fluxer account. They can browse
-  the karma scoreboard and see the commands they're allowed to run, and admins
-  change the settings there.
+  the karma scoreboard, play and add sounds, and see the commands they're
+  allowed to run, and admins change the settings there.
 
 Fluxer has no slash commands or buttons yet, so commands start with a prefix,
 `!` by default, and every vote is a reaction.
@@ -73,7 +76,8 @@ bun run build
 
 That gives you `dist/orianna`, one executable with the web interface and the
 Bun runtime inside. It runs on the same kind of machine that built it and
-needs ImageMagick 7 next to it. To start it:
+needs ImageMagick 7 and ffmpeg, with ffprobe and libopus, next to it. To
+start it:
 
 ```sh
 cp config.example.json config.json   # fill in the instance, and `web` or remove it
@@ -100,6 +104,7 @@ leaves off.
 | Role menus | The menu channels | Send Messages, Embed Links, Add Reactions, Manage Messages, Read Message History |
 | Karma | Where members react | View Channel, Read Message History |
 | Karma rules | The server | Manage Roles, with the bot's highest role above every rule role; Kick Members and Ban Members for those rules |
+| Soundboard | The voice channels | View Channel, Connect, Speak |
 
 Manage Messages lets the bot move a vote when someone picks another answer,
 clear reactions that don't belong, and delete the `!poll` message once the
@@ -108,8 +113,8 @@ lists. Mention Everyone is for the `@here` on each proposal.
 
 ## Development
 
-The flake's dev shell provides Bun, SQLite and ImageMagick from the same
-nixpkgs as the package build. Enter it with `nix develop`, or run
+The flake's dev shell provides Bun, SQLite, ImageMagick and ffmpeg from
+the same nixpkgs as the package build. Enter it with `nix develop`, or run
 `direnv allow` to load it automatically through `.envrc`.
 
 ```sh

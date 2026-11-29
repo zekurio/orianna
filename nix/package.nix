@@ -1,14 +1,20 @@
 {
   lib,
+  stdenv,
   stdenvNoCC,
   bun,
+  ffmpeg-headless,
   imagemagick,
   makeWrapper,
+  patchelf,
 }:
 
 let
   fs = lib.fileset;
   version = (lib.importJSON ../package.json).version;
+
+  # LiveKit's library for the other Linux, which nodeModules has too.
+  otherLivekit = if stdenvNoCC.hostPlatform.isAarch64 then "linux-x64-gnu" else "linux-arm64-gnu";
 
   # Production dependencies from bun.lock. Update `outputHash` whenever the
   # lockfile changes: set it to lib.fakeHash, build, and copy the hash from the error.
@@ -32,7 +38,9 @@ let
     buildPhase = ''
       runHook preBuild
       export HOME=$TMPDIR BUN_INSTALL_CACHE_DIR=$TMPDIR/bun-cache
-      bun install --frozen-lockfile --production --ignore-scripts --no-progress
+      # Every Linux's optional packages, like LiveKit's library, so the hash
+      # is the same on each system.
+      bun install --frozen-lockfile --production --ignore-scripts --no-progress --os=linux --cpu='*'
       runHook postBuild
     '';
     # Bun resolves a package's imports from its real path, past the symlink
@@ -49,7 +57,7 @@ let
     impureEnvVars = lib.fetchers.proxyImpureEnvVars;
     outputHashMode = "recursive";
     outputHashAlgo = "sha256";
-    outputHash = "sha256-Sq+QNINgS5JHDOj1ikZHvTu6pk7XUrVDj/V5AmftIsw=";
+    outputHash = "sha256-eEhNIInCbWzk7d7pgVfKYfSR1fKosDr/Py8l7NXX6b0=";
   };
 in
 stdenvNoCC.mkDerivation {
@@ -71,6 +79,7 @@ stdenvNoCC.mkDerivation {
   nativeBuildInputs = [
     bun
     makeWrapper
+    patchelf
   ];
 
   # `bun run build` compiles the bot, the web interface and the migrations into
@@ -83,15 +92,26 @@ stdenvNoCC.mkDerivation {
     # by where Bun found it, and a store path there would keep node_modules
     # in the closure.
     cp -r ${nodeModules}/node_modules node_modules
+    chmod -R u+w node_modules
+    # The executable carries LiveKit's library for this machine only, and
+    # the library finds libstdc++ in the store, where NixOS keeps it.
+    rm -rf node_modules/@livekit/rtc-ffi-bindings-${otherLivekit}
+    patchelf --add-rpath ${lib.getLib stdenv.cc.cc}/lib node_modules/@livekit/rtc-ffi-bindings-*/*.node
     export HOME=$TMPDIR
     bun run build
     runHook postBuild
   '';
   installPhase = ''
     runHook preInstall
-    # Emoji and sticker images are processed with ImageMagick's `magick`.
+    # Emoji and sticker images are processed with ImageMagick's `magick`,
+    # and sounds with ffmpeg.
     install -Dm755 dist/orianna $out/bin/orianna
-    wrapProgram $out/bin/orianna --prefix PATH : ${lib.makeBinPath [ imagemagick ]}
+    wrapProgram $out/bin/orianna --prefix PATH : ${
+      lib.makeBinPath [
+        imagemagick
+        ffmpeg-headless
+      ]
+    }
     runHook postInstall
   '';
   # Bun keeps the program in the executable's `.bun` section. Stripping drops

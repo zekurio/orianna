@@ -1,8 +1,9 @@
 import { cdnEmojiURL, type Guild, type GuildChannel, Routes } from "@fluxerjs/core";
 import { Cause, Effect, Exit, Layer, Option, Predicate, Ref, Result, Schema } from "effect";
 import { Headers } from "effect/http";
-import { type Command, formatUsage, isGroup, mayRun, optionHelp, type UserError } from "../commands/command.ts";
+import { type Command, formatUsage, isGroup, mayRun, optionHelp, refuse, type UserError } from "../commands/command.ts";
 import { CommandList } from "../commands/router.ts";
+import { SOUNDBOARD_DEFAULTS } from "../config.ts";
 import { type ParsedEmoji, parseEmoji } from "../emoji.ts";
 import { Fluxer, type FluxerError, logFailure, request, tagOf } from "../fluxer.ts";
 import { CurrentGuild } from "../guild.ts";
@@ -13,6 +14,20 @@ import { currentKarma, disableKarma, setKarma } from "../karma/manage.ts";
 import { millis, tagLogs } from "../log.ts";
 import { GuildAccess, PERMISSIONS } from "../permissions/rules.ts";
 import { Settings } from "../settings/settings.ts";
+import { Audio } from "../soundboard/audio.ts";
+import {
+  addSound,
+  currentSoundboard,
+  disableSoundboard,
+  editSound,
+  playSound,
+  removeSound,
+  setSoundboard,
+  stopSounds,
+  type SoundProblem,
+} from "../soundboard/manage.ts";
+import { type SoundSummary, Sounds } from "../soundboard/sounds.ts";
+import { Voice } from "../soundboard/voice.ts";
 import { unicodeEmoji } from "./emoji.ts";
 import {
   Authentication,
@@ -29,6 +44,9 @@ import {
   Refused,
   SettingsRejected,
   SignedOut,
+  type Soundboard,
+  type SoundInfo,
+  SoundRejected,
   WebRpcs,
 } from "./rpc.ts";
 import { SESSION_COOKIE, Sessions } from "./sessions.ts";
@@ -50,7 +68,7 @@ const hide =
     Effect.catchCause(effect, (cause) => logFailure(what)(cause).pipe(Effect.andThen(Effect.die(PROBLEM))));
 
 /** The errors in the schemas, which the member reads. */
-type Answer = Refused | SettingsRejected;
+type Answer = Refused | SettingsRejected | SoundRejected;
 
 /**
  * Answers with a UserError as {@link Refused}, and with the errors from the
@@ -186,6 +204,9 @@ export const HandlersLive = WebRpcs.toLayer(
     const { client } = yield* Fluxer;
     const guilds = yield* Guilds;
     const commandList = yield* CommandList;
+    // Every guild shares the bot's voice connection and ffmpeg.
+    const voice = yield* Voice;
+    const audio = yield* Audio;
     const emojiUrl = (id: string, animated: boolean) =>
       cdnEmojiURL(id, animated, { mediaBase: client.instance.endpoints.media });
     /** The picture of a custom emoji, null for a Unicode one. */
@@ -214,6 +235,13 @@ export const HandlersLive = WebRpcs.toLayer(
         return yield* effect.pipe(Effect.provideContext(context));
       });
 
+    /**
+     * Runs a soundboard call with the guild's services, and with voice and
+     * audio, which the bot shares between guilds.
+     */
+    const inSoundboard = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      inGuild(effect.pipe(Effect.provideService(Voice, voice), Effect.provideService(Audio, audio)));
+
     /** The member and the guild a call is about. */
     const member = Effect.gen(function* () {
       const { userId, guild } = yield* CurrentMember;
@@ -235,6 +263,9 @@ export const HandlersLive = WebRpcs.toLayer(
     /** Turns settings that don't validate into the problems the app shows next to each field. */
     const rejected = (err: { problems: readonly string[] }) => new SettingsRejected({ problems: [...err.problems] });
 
+    /** Turns a sound's problem into the field and message the form marks. */
+    const soundRejected = (err: SoundProblem) => new SoundRejected({ field: err.field, message: err.message });
+
     /** Refuses members without `karma.config`. */
     const mayConfigKarma = Effect.gen(function* () {
       const { userId } = yield* member;
@@ -249,6 +280,28 @@ export const HandlersLive = WebRpcs.toLayer(
       const emoji = parseEmoji(text);
       return { emoji: emoji?.text ?? text, url: customEmojiUrl(emoji) };
     };
+
+    /** The members who added these sounds and are still in the server, by ID. */
+    const addersOf = Effect.fnUntraced(function* (sounds: readonly SoundSummary[]) {
+      return yield* (yield* KarmaGuild).members([...new Set(sounds.map((sound) => sound.addedBy))]);
+    });
+
+    /** A sound as the app lists it, with the name of who added it. */
+    const soundInfo = (
+      sound: SoundSummary,
+      adders: ReadonlyMap<string, { readonly name: string }>,
+      editable: boolean,
+    ): SoundInfo => ({
+      id: sound.id,
+      name: sound.name,
+      emoji: sound.emoji === null ? null : emojiInfo(sound.emoji),
+      durationMs: sound.durationMs,
+      peaks: sound.peaks,
+      plays: sound.plays,
+      addedBy: { id: sound.addedBy, name: adders.get(sound.addedBy)?.name ?? null },
+      addedAt: sound.addedAt.getTime(),
+      editable,
+    });
 
     /** The guild as the session lists it, when the user is a member of it. */
     const sharedGuild = (userId: string, guildId: string) =>
@@ -269,6 +322,7 @@ export const HandlersLive = WebRpcs.toLayer(
           iconUrl: guildIconUrl(guild),
           admin: permissions.bypass !== null,
           configKarma: permissions.has("karma.config"),
+          manageSoundboard: permissions.has("soundboard.manage"),
           prefix,
         };
         return info;
@@ -545,6 +599,119 @@ export const HandlersLive = WebRpcs.toLayer(
             yield* disableKarma(userId);
           }),
         ).pipe(answer("disabling karma")),
+
+      soundboard: () =>
+        inSoundboard(
+          Effect.gen(function* () {
+            const { userId, guildId } = yield* member;
+            const config = (yield* Settings.current).soundboard;
+            const permissions = yield* (yield* GuildAccess).permissionsOf(userId);
+            const canAdd = permissions.has("soundboard.add");
+            const canManage = permissions.has("soundboard.manage");
+            const sounds = config ? yield* (yield* Sounds).list : [];
+            const adders = yield* addersOf(sounds);
+            const emojis = canAdd || canManage ? yield* serverEmojis(guildId) : [];
+            const soundboard: Soundboard = {
+              on: config !== undefined,
+              config: config ?? SOUNDBOARD_DEFAULTS,
+              sounds: sounds.map((sound) =>
+                soundInfo(sound, adders, (sound.addedBy === userId && canAdd) || canManage),
+              ),
+              canPlay: permissions.has("soundboard.play"),
+              canAdd,
+              canManage,
+              emojis,
+            };
+            return soundboard;
+          }),
+        ).pipe(hide("loading the soundboard")),
+
+      soundboardVoice: () =>
+        Effect.gen(function* () {
+          const { userId, guildId } = yield* member;
+          return {
+            voice: yield* voice.channelOf(guildId, userId),
+            playing: yield* voice.playing(guildId),
+          };
+        }).pipe(hide("checking who's in voice")),
+
+      soundAudio: ({ id }) =>
+        inSoundboard(
+          Effect.gen(function* () {
+            if (!(yield* currentSoundboard)) return yield* refuse("The soundboard is off in this server.");
+            const sound = yield* (yield* Sounds).withAudio(id);
+            if (!sound) return yield* refuse("There's no such sound.");
+            return new Uint8Array(sound.audio);
+          }),
+        ).pipe(answer("loading a sound")),
+
+      playSound: ({ id }) =>
+        inSoundboard(
+          Effect.gen(function* () {
+            const { userId } = yield* member;
+            const sound = yield* (yield* Sounds).byId(id);
+            if (!sound) return yield* refuse("There's no such sound.");
+            yield* playSound(userId, sound);
+          }),
+        ).pipe(answer("playing a sound")),
+
+      stopSounds: () =>
+        inSoundboard(
+          Effect.gen(function* () {
+            const { userId } = yield* member;
+            yield* stopSounds(userId);
+          }),
+        ).pipe(answer("stopping the sounds")),
+
+      addSound: ({ name, emoji, file, startMs, endMs }) =>
+        inSoundboard(
+          Effect.gen(function* () {
+            const { userId } = yield* member;
+            const { sound } = yield* addSound(userId, { name, emoji, file, startMs, endMs }).pipe(
+              Effect.catchTag("SoundProblem", (err) => Effect.fail(soundRejected(err))),
+            );
+            // They may change what they just added.
+            return soundInfo(sound, yield* addersOf([sound]), true);
+          }),
+        ).pipe(answer("adding a sound")),
+
+      editSound: ({ id, name, emoji }) =>
+        inSoundboard(
+          Effect.gen(function* () {
+            const { userId } = yield* member;
+            const sound = yield* editSound(userId, id, { name, emoji }).pipe(
+              Effect.catchTag("SoundProblem", (err) => Effect.fail(soundRejected(err))),
+            );
+            // It's theirs or they manage the soundboard, or they couldn't have changed it.
+            return soundInfo(sound, yield* addersOf([sound]), true);
+          }),
+        ).pipe(answer("changing a sound")),
+
+      removeSound: ({ id }) =>
+        inSoundboard(
+          Effect.gen(function* () {
+            const { userId } = yield* member;
+            yield* removeSound(userId, id);
+          }),
+        ).pipe(answer("removing a sound")),
+
+      setSoundboard: ({ soundboard: config }) =>
+        inSoundboard(
+          Effect.gen(function* () {
+            const { userId } = yield* member;
+            yield* setSoundboard(config, userId).pipe(
+              Effect.catchTag("InvalidSettings", (err) => Effect.fail(rejected(err))),
+            );
+          }),
+        ).pipe(answer("setting the soundboard")),
+
+      disableSoundboard: () =>
+        inSoundboard(
+          Effect.gen(function* () {
+            const { userId } = yield* member;
+            yield* disableSoundboard(userId);
+          }),
+        ).pipe(answer("disabling the soundboard")),
     };
   }),
 );

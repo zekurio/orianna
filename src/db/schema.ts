@@ -197,6 +197,31 @@ export const karmaVotes = snakeCase.table(
   ],
 );
 
+/** The guild's soundboard; src/soundboard/sounds.ts keeps it. */
+export const sounds = snakeCase.table(
+  "sounds",
+  {
+    id: integer().primaryKey({ autoIncrement: true }),
+    guildId: text().notNull(),
+    /** What members type to play it, like `airhorn`. One per name in a guild. */
+    name: text().notNull(),
+    /** On its button: a Unicode emoji, or `<:name:id>` for a custom one. */
+    emoji: text(),
+    /** WebM with one Opus track, mono at 48 kHz, the way fluxer.js plays it. */
+    audio: blob({ mode: "buffer" }).notNull(),
+    durationMs: integer().notNull(),
+    /**
+     * How loud each of its slices is, from 0 to 100, left to right, for the
+     * waveforms on the web interface.
+     */
+    peaks: text({ mode: "json" }).$type<number[]>().notNull(),
+    addedBy: text().notNull(),
+    addedAt: integer({ mode: "timestamp_ms" }).notNull(),
+    plays: integer().notNull().default(0),
+  },
+  (t) => [uniqueIndex("sounds_guild_id_name_idx").on(t.guildId, t.name)],
+);
+
 /**
  * The bot settings, one JSON document per guild. The bot validates them when
  * it loads them; src/settings/settings.ts reads and writes them.

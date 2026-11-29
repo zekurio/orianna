@@ -3,6 +3,7 @@ import tailwind from "bun-plugin-tailwind";
 import type { Encoding, WebFile } from "../src/web/assets.ts";
 import cn from "./cn.ts";
 import solid from "./solid.ts";
+import voice, { VOICE_EXTERNALS } from "./voice.ts";
 
 // `bun run build`: the bot, the web interface and the migrations in one
 // executable, dist/orianna. The `bun build` CLI can't load plugins yet, and
@@ -95,6 +96,8 @@ check(
     bytecode: true,
     format: "esm",
     minify: true,
+    plugins: [voice],
+    external: VOICE_EXTERNALS,
     // src/web/server.ts serves these instead of bundling the app itself.
     define: { ...define, "process.env.ORIANNA_WEB_FILES": JSON.stringify(JSON.stringify(files)) },
     sourcemap: "linked",

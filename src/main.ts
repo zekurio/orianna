@@ -19,6 +19,8 @@ import { PollService } from "./polls/service.ts";
 import { attachReactions } from "./reactions.ts";
 import { settingsCommands } from "./settings/commands.ts";
 import { SettingsStore } from "./settings/settings.ts";
+import { Audio } from "./soundboard/audio.ts";
+import { Voice } from "./soundboard/voice.ts";
 import { WebListener, WebServer } from "./web/server.ts";
 
 const Platform = Layer.mergeAll(BunServices.layer, BunDns.layer, FetchHttpClient.layer);
@@ -36,8 +38,11 @@ const Core = Layer.mergeAll(
   WebListener.layer,
 ).pipe(Layer.provideMerge(Config));
 
-/** What every guild shares; each guild's own services come from Guilds. */
-const Shared = Layer.mergeAll(CommandList.layer, FluxerPollTransport, ImageMagick.layer).pipe(
+/**
+ * What every guild shares; each guild's own services come from Guilds. Voice
+ * is built before the bot logs in, to hear who's in voice from the start.
+ */
+const Shared = Layer.mergeAll(CommandList.layer, FluxerPollTransport, ImageMagick.layer, Audio.layer, Voice.layer).pipe(
   Layer.provideMerge(Core),
 );
 
@@ -109,6 +114,14 @@ const run = Effect.fnUntraced(function* (hangups: Queue.Queue<void>) {
       Effect.forEach(problems, (problem) =>
         Effect.logError(`emoji and sticker images won't work: ${problem}`),
       ),
+    ),
+    Effect.forkScoped,
+  );
+
+  // So does the soundboard, so ffmpeg being missing only warns too.
+  yield* (yield* Audio).check.pipe(
+    Effect.flatMap((problems) =>
+      Effect.forEach(problems, (problem) => Effect.logError(`sounds can't be added: ${problem}`)),
     ),
     Effect.forkScoped,
   );

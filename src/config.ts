@@ -53,7 +53,7 @@ const PermissionsSchema = Schema.Struct({
    * everyone propose emojis and stickers and start polls.
    */
   everyone: Schema.Array(Schema.String).pipe(
-    orDefault(["+emoji.propose", "+sticker.propose", "+polls.create"]),
+    orDefault(["+emoji.propose", "+sticker.propose", "+polls.create", "+soundboard.play"]),
   ),
   /** Rules for members with a role, keyed by role ID. */
   roles: Schema.Record(Schema.String, Schema.Array(Schema.String)).pipe(orDefault({})),
@@ -125,6 +125,25 @@ const KarmaSchema = Schema.Struct({
   rules: Schema.Array(KarmaRuleSchema).pipe(orDefault([])),
 });
 
+const SoundboardSchema = Schema.Struct({
+  /**
+   * The longest a sound may be, in seconds, 30 at most. A longer file is cut
+   * to its first `maxSeconds`, unless the web interface trims it first.
+   */
+  maxSeconds: Schema.Number.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(30)).pipe(
+    orDefault(10),
+  ),
+  /** How many sounds the server keeps. */
+  maxSounds: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 500 })).pipe(orDefault(100)),
+  /**
+   * How long the bot stays in a voice channel after its last sound, in
+   * minutes, so the next one starts at once. 0 leaves as soon as it's done.
+   */
+  idleMinutes: Schema.Number.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(60)).pipe(
+    orDefault(5),
+  ),
+});
+
 /**
  * Bot settings: what the bot does in the guild. They live in the database,
  * where the web interface, `!settings` and `!karma` edit them
@@ -154,6 +173,11 @@ export const BotSettingsSchema = Schema.Struct({
    * - `polls.end-any`: end anyone's poll early with 🛑, not just one's own
    * - `karma.config`: change karma with `!karma set`, `disable`, `block`,
    *   `unblock`, `addrule` and `removerule`, and see it with `settings`
+   * - `soundboard.play`: play sounds in the voice channel one is in, and
+   *   stop them
+   * - `soundboard.add`: add sounds, and rename or delete one's own
+   * - `soundboard.manage`: rename or delete anyone's sounds, and turn the
+   *   soundboard on, off, or change its settings
    *
    * The most specific rule that names a permission decides it, so
    * `-emoji.decide` beats `+emoji.*`, which beats `+*`. Between rules that
@@ -161,9 +185,10 @@ export const BotSettingsSchema = Schema.Struct({
    * `everyone`, and a higher role beats a lower one. A permission no rule
    * names is denied.
    *
-   * Members with Manage Expressions get `+emoji.*` and `+sticker.*`. The
-   * guild owner and members with Administrator may do everything, and only
-   * they may change the other settings; `karma.config` covers the `karma`
+   * Members with Manage Expressions get `+emoji.*`, `+sticker.*` and
+   * `+soundboard.*`. The guild owner and members with Administrator may do
+   * everything, and only they may change the other settings; `karma.config`
+   * covers the `karma` section and `soundboard.manage` the `soundboard`
    * section. `!perms` shows what a member may do and which rule decided it.
    */
   permissions: PermissionsSchema.pipe(orDefault({})),
@@ -202,6 +227,15 @@ export const BotSettingsSchema = Schema.Struct({
    * while this section is missing.
    */
   karma: Schema.optionalKey(KarmaSchema),
+  /**
+   * Sounds members play in voice: the bot joins the voice channel the member
+   * is in and plays it there. Members add sounds with `!sound add` or on the
+   * web interface, which turns any common audio file into a short clip at
+   * an even loudness. The bot needs View Channel, Connect and Speak in the
+   * voice channels. Off while this section is missing; turning it off keeps
+   * the sounds for when it's back on.
+   */
+  soundboard: Schema.optionalKey(SoundboardSchema),
 });
 
 export type BotSettings = typeof BotSettingsSchema.Type;
@@ -279,9 +313,13 @@ export type RoleMenusConfig = typeof RoleMenusSchema.Type;
 export type RoleMenuConfig = typeof RoleMenuSchema.Type;
 export type KarmaConfig = typeof KarmaSchema.Type;
 export type KarmaRule = typeof KarmaRuleSchema.Type;
+export type SoundboardConfig = typeof SoundboardSchema.Type;
 
 /** What karma starts as when it's turned on. */
 export const KARMA_DEFAULTS: KarmaConfig = Schema.decodeUnknownSync(KarmaSchema)({});
+
+/** What the soundboard starts as when it's turned on. */
+export const SOUNDBOARD_DEFAULTS: SoundboardConfig = Schema.decodeUnknownSync(SoundboardSchema)({});
 
 export class ConfigError extends Data.TaggedError("ConfigError")<{ readonly message: string }> {}
 

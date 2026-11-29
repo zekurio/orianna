@@ -18,6 +18,7 @@ import { attachPollMessageDeletes } from "./polls/fluxer.ts";
 import { attachRoleMenuEvents } from "./roles/fluxer.ts";
 import { makeRoleMenus } from "./roles/menus.ts";
 import { Settings } from "./settings/settings.ts";
+import { soundCommands } from "./soundboard/commands.ts";
 
 // The features each guild's settings turn on, built from the settings and
 // built again when they change. main.ts runs them for every guild the bot is
@@ -36,7 +37,13 @@ const warnUnknownRoles = Effect.gen(function* () {
  * What a change has to touch for the features to be built again. The rest is
  * read on every use, like karma, which only needs a start over to turn on or off.
  */
-const featureSettings = ({ prefix: _prefix, permissions: _permissions, karma, ...rest }: BotSettings) => ({
+const featureSettings = ({
+  prefix: _prefix,
+  permissions: _permissions,
+  karma,
+  soundboard: _soundboard,
+  ...rest
+}: BotSettings) => ({
   ...rest,
   karma: karma !== undefined,
 });
@@ -88,6 +95,10 @@ const startFeatures = Effect.fnUntraced(function* (
   if (community) commands.push(...pollCommands(community, settings.polls!.defaultHours));
   // Built while it's off too, so `!karma set` can turn it on.
   commands.push(yield* karmaCommands());
+  // Built while it's off too, so `!sound` says it's off. It reads its
+  // settings on every use, and turning it off takes the bot out of voice,
+  // so a change to it doesn't start the features over.
+  commands.push(yield* soundCommands());
   // Built even without a `roleMenus` section, so removing it takes the menus down.
   const roleMenus = yield* makeRoleMenus(settings.roleMenus);
 

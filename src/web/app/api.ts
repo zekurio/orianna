@@ -15,6 +15,17 @@ export class Api extends AtomRpc.Service<Api>()("orianna/web/Api", {
 /** Everything shown of karma, refreshed when it's set differently. */
 export const KARMA_KEYS = ["karma"];
 
+/** Everything shown of the soundboard, refreshed when a sound or its settings change. */
+export const SOUND_KEYS = ["sounds"];
+
+/** The soundboard page's call, which the add and settings dialogs read too. */
+export const soundboardQuery = (guildId: string) =>
+  Api.query("soundboard", { guildId }, { reactivityKeys: SOUND_KEYS });
+
+/** The member's voice channel and what plays, which the soundboard page asks for every so often. */
+export const soundboardVoiceQuery = (guildId: string) =>
+  Api.query("soundboardVoice", { guildId }, { reactivityKeys: SOUND_KEYS });
+
 /**
  * What the karma settings form offers. The karma page mounts it ahead with
  * `useAtomMount`, so the form is ready when it opens.

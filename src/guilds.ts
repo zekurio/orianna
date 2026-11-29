@@ -16,6 +16,7 @@ import { FluxerRoleGuild } from "./roles/fluxer.ts";
 import type { RoleGuild } from "./roles/menus.ts";
 import { FluxerSettingsGuild } from "./settings/fluxer.ts";
 import { Settings, type SettingsGuild, SettingsStore } from "./settings/settings.ts";
+import { Sounds } from "./soundboard/sounds.ts";
 
 // The bot serves every guild it's in. Each guild gets its own services, for
 // its settings and for talking to Fluxer about it; features, commands and web
@@ -31,13 +32,14 @@ export type GuildServices =
   | ExpressionGuild
   | KarmaGuild
   | Karma
+  | Sounds
   | CommunityPollChat;
 
 /** What every guild's services are built from. */
 type Shared = Fluxer | Database | SettingsStore | PollTransport;
 
 const guildLayer = (guildId: string) =>
-  Karma.layer.pipe(
+  Layer.mergeAll(Karma.layer, Sounds.layer).pipe(
     Layer.provideMerge(
       Layer.mergeAll(
         FluxerGuildAccess,

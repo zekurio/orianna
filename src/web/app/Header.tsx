@@ -8,6 +8,7 @@ import {
   type Icon,
   ShieldStarIcon,
   SignOutIcon,
+  SpeakerHighIcon,
   ThumbsUpIcon,
   UserCircleIcon,
 } from "@/components/icons";
@@ -30,6 +31,7 @@ import { Link, navigate } from "./router.tsx";
 /** A guild's pages, by their path within it. */
 const TABS: { page: string; label: string; icon: Icon }[] = [
   { page: "/karma", label: "Karma", icon: ThumbsUpIcon },
+  { page: "/sounds", label: "Sounds", icon: SpeakerHighIcon },
   { page: "/commands", label: "Commands", icon: BookOpenTextIcon },
 ];
 

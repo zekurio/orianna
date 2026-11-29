@@ -1,7 +1,7 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "cea5c5f6-c55f-48c7-820b-0b6f043cf14c",
+  "id": "80211f84-9393-47c9-a89b-4582c058e0a5",
   "prevIds": [
     "00000000-0000-0000-0000-000000000000"
   ],
@@ -40,6 +40,10 @@
     },
     {
       "name": "settings_changes",
+      "entityType": "tables"
+    },
+    {
+      "name": "sounds",
       "entityType": "tables"
     },
     {
@@ -671,6 +675,106 @@
       "entityType": "columns"
     },
     {
+      "table": "sounds",
+      "name": "id",
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": true,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "sounds",
+      "name": "guild_id",
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "sounds",
+      "name": "name",
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "sounds",
+      "name": "emoji",
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "sounds",
+      "name": "audio",
+      "type": "blob",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "sounds",
+      "name": "duration_ms",
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "sounds",
+      "name": "peaks",
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "sounds",
+      "name": "added_by",
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "sounds",
+      "name": "added_at",
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "sounds",
+      "name": "plays",
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
       "table": "votes",
       "name": "poll_id",
       "type": "integer",
@@ -923,6 +1027,24 @@
       "entityType": "indexes"
     },
     {
+      "table": "sounds",
+      "name": "sounds_guild_id_name_idx",
+      "columns": [
+        {
+          "value": "guild_id",
+          "isExpression": false
+        },
+        {
+          "value": "name",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "entityType": "indexes"
+    },
+    {
       "table": "web_sessions",
       "name": "web_sessions_expires_at_idx",
       "columns": [
@@ -1100,6 +1222,15 @@
     {
       "table": "settings_changes",
       "name": "settings_changes_pk",
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "entityType": "pks"
+    },
+    {
+      "table": "sounds",
+      "name": "sounds_pk",
       "columns": [
         "id"
       ],

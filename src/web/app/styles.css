@@ -176,3 +176,23 @@
     opacity: 1;
   }
 }
+
+/* A playing sound's waveform fills from left to right for as long as the
+   sound lasts. The pad sets --sweep-duration, and --sweep-delay, negative,
+   for how far the sound already is. Without motion it's filled at once. */
+@utility sweep {
+  animation: sweep var(--sweep-duration) linear var(--sweep-delay) both;
+
+  @media (prefers-reduced-motion: reduce) {
+    animation: none;
+  }
+}
+
+@keyframes sweep {
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+  to {
+    clip-path: inset(0 0 0 0);
+  }
+}

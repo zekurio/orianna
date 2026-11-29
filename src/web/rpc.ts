@@ -51,6 +51,8 @@ export const GuildInfo = Schema.Struct({
   admin: Schema.Boolean,
   /** The member has `karma.config` there, so may change karma. */
   configKarma: Schema.Boolean,
+  /** The member has `soundboard.manage` there, so may set up the soundboard. */
+  manageSoundboard: Schema.Boolean,
   /** What commands start with there. */
   prefix: Schema.String,
 });
@@ -206,6 +208,104 @@ export const SettingsChangeInfo = Schema.Struct({
 });
 export type SettingsChangeInfo = typeof SettingsChangeInfo.Type;
 
+/** How many slices a sound's waveform has; see `peaks` in src/db/schema.ts. */
+export const PEAKS = 48;
+
+/** What members type to play a sound: lowercase letters, digits, `-` and `_`. */
+export const SOUND_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+/** How large a file may be to become a sound, before it's cut and compressed. */
+export const MAX_SOUND_FILE_BYTES = 8 * 1024 * 1024;
+
+/** A sound on the soundboard. */
+export const SoundInfo = Schema.Struct({
+  id: Schema.Number,
+  name: Schema.String,
+  emoji: Schema.NullOr(EmojiInfo),
+  durationMs: Schema.Number,
+  /** {@link PEAKS} loudnesses from 0 to 100, left to right. */
+  peaks: Schema.Array(Schema.Number),
+  plays: Schema.Number,
+  /** The member who added it; `name` is null once they've left the server. */
+  addedBy: Schema.Struct({ id: Schema.String, name: Schema.NullOr(Schema.String) }),
+  /** In ms since the epoch. */
+  addedAt: Schema.Number,
+  /** The member may rename or delete it: it's their own, or they have `soundboard.manage`. */
+  editable: Schema.Boolean,
+});
+export type SoundInfo = typeof SoundInfo.Type;
+
+/** The `soundboard` section of the settings, as members with `soundboard.manage` set it. */
+export const SoundboardInput = Schema.Struct({
+  maxSeconds: Schema.Number.check(
+    Schema.isGreaterThanOrEqualTo(1, { message: "1 second or more." }),
+    Schema.isLessThanOrEqualTo(30, { message: "30 seconds at most." }),
+  ),
+  maxSounds: Schema.Number.check(
+    Schema.isInt({ message: "A whole number from 1 to 500." }),
+    Schema.isBetween({ minimum: 1, maximum: 500 }, { message: "A whole number from 1 to 500." }),
+  ),
+  idleMinutes: Schema.Number.check(
+    Schema.isGreaterThanOrEqualTo(0, { message: "0 minutes or more." }),
+    Schema.isLessThanOrEqualTo(60, { message: "60 minutes at most." }),
+  ),
+});
+export type SoundboardInput = typeof SoundboardInput.Type;
+
+/** What the soundboard page shows. */
+export const Soundboard = Schema.Struct({
+  on: Schema.Boolean,
+  /** As it's set now, or what turning it on starts with. */
+  config: SoundboardInput,
+  /** By name; empty while the soundboard is off. */
+  sounds: Schema.Array(SoundInfo),
+  /** The member has `soundboard.play`. */
+  canPlay: Schema.Boolean,
+  /** The member has `soundboard.add`. */
+  canAdd: Schema.Boolean,
+  /** The member has `soundboard.manage`. */
+  canManage: Schema.Boolean,
+  /** The server's custom emoji, for sound buttons; empty for members who can't add sounds. */
+  emojis: Schema.Array(Schema.Struct({ text: Schema.String, name: Schema.String, url: Schema.String })),
+});
+export type Soundboard = typeof Soundboard.Type;
+
+/** What changes while the soundboard page is open, which it asks for every so often. */
+export const SoundboardVoice = Schema.Struct({
+  /** The voice channel the member is in, where their sounds play; null when they're in none. */
+  voice: Schema.NullOr(Schema.Struct({ id: Schema.String, name: Schema.String })),
+  /** What the bot is playing in the server right now, if anything. */
+  playing: Schema.NullOr(
+    Schema.Struct({
+      soundId: Schema.Number,
+      channelId: Schema.String,
+      /** In ms since the epoch. */
+      startedAt: Schema.Number,
+    }),
+  ),
+});
+export type SoundboardVoice = typeof SoundboardVoice.Type;
+
+/** A sound wasn't added or changed because of one of its fields, which the form marks. */
+export class SoundRejected extends Schema.TaggedError<SoundRejected>()("SoundRejected", {
+  field: Schema.Literals(["name", "emoji", "file"]),
+  message: Schema.String,
+}) {}
+
+/** A new sound, from a file the member picked and the part of it they kept. */
+const NewSound = Schema.Struct({
+  guildId: GuildId,
+  name: Schema.String,
+  /** A Unicode emoji or `<:name:id>`; null for none. */
+  emoji: Schema.NullOr(Schema.String),
+  /** Any audio file ffmpeg reads, {@link MAX_SOUND_FILE_BYTES} at most. */
+  file: Schema.Uint8Array,
+  /** Where the sound starts in the file, in ms. */
+  startMs: Schema.Number.check(Schema.isGreaterThanOrEqualTo(0)),
+  /** Where it ends; null for the end of the file. Either way it's cut to `maxSeconds`. */
+  endMs: Schema.NullOr(Schema.Number.check(Schema.isGreaterThan(0))),
+});
+
 /** A command option, as `!help` shows it. */
 const CommandOption = Schema.Struct({
   name: Schema.String,
@@ -302,6 +402,40 @@ export const WebRpcs = RpcGroup.make(
   }),
   /** Turns karma off. Members keep their karma for when it's back on. */
   Rpc.make("disableKarma", { payload: { guildId: GuildId }, error: Refused }),
+  /** The soundboard and what the member may do with it. */
+  Rpc.make("soundboard", { payload: { guildId: GuildId }, success: Soundboard }),
+  /** The member's voice channel and what the bot plays, which the page asks for again and again. */
+  Rpc.make("soundboardVoice", { payload: { guildId: GuildId }, success: SoundboardVoice }),
+  /** A sound's audio, WebM with Opus, for the member to listen to on their own. */
+  Rpc.make("soundAudio", {
+    payload: { guildId: GuildId, id: Schema.Number },
+    success: Schema.Uint8Array,
+    error: Refused,
+  }),
+  /** Plays a sound in the member's voice channel, cutting off the one before. */
+  Rpc.make("playSound", { payload: { guildId: GuildId, id: Schema.Number }, error: Refused }),
+  /** Stops what the bot is playing and leaves the voice channel. */
+  Rpc.make("stopSounds", { payload: { guildId: GuildId }, error: Refused }),
+  /** Adds a sound, for members with `soundboard.add`. */
+  Rpc.make("addSound", {
+    payload: NewSound.fields,
+    success: SoundInfo,
+    error: Schema.Union([Refused, SoundRejected]),
+  }),
+  /** Renames a sound or changes its emoji. */
+  Rpc.make("editSound", {
+    payload: { guildId: GuildId, id: Schema.Number, name: Schema.String, emoji: Schema.NullOr(Schema.String) },
+    success: SoundInfo,
+    error: Schema.Union([Refused, SoundRejected]),
+  }),
+  Rpc.make("removeSound", { payload: { guildId: GuildId, id: Schema.Number }, error: Refused }),
+  /** Turns the soundboard on with these settings, or changes them, for members with `soundboard.manage`. */
+  Rpc.make("setSoundboard", {
+    payload: { guildId: GuildId, soundboard: SoundboardInput },
+    error: Schema.Union([Refused, SettingsRejected]),
+  }),
+  /** Turns the soundboard off. The sounds stay for when it's back on. */
+  Rpc.make("disableSoundboard", { payload: { guildId: GuildId }, error: Refused }),
 )
   .middleware(Authentication)
   // The last middleware runs first, so calls that don't get past
