@@ -11,13 +11,6 @@ const ascii = (bytes: Uint8Array, start: number, end: number) =>
 /** Enough leading bytes for {@link sniffImage} to tell every format apart. */
 const SNIFF_BYTES = 12;
 
-/**
- * Largest image the bot downloads, unless the configured limit is higher.
- * Images over that limit are scaled down until they fit, so this is well
- * above the default.
- */
-export const SOURCE_MAX_BYTES = 8 * 1024 * 1024;
-
 export const UNSUPPORTED_IMAGE = "The image must be a PNG, JPEG, GIF, WebP or AVIF file.";
 
 /**
@@ -51,11 +44,11 @@ export function isAvifSequence(bytes: Uint8Array): boolean {
 
 /**
  * Downloads an attached or linked image, refusing anything larger than
- * `maxBytes`. The magic bytes are checked as soon as they arrive, so a link to
- * a web page or any other non-image is dropped without downloading the rest.
- * {@link downloadFile} says which hosts the bot connects to.
+ * `maxBytes` when set. The magic bytes are checked as soon as they arrive, so
+ * a link to a web page or any other non-image is dropped without downloading
+ * the rest. {@link downloadFile} says which hosts the bot connects to.
  */
-export function downloadImage(url: string, maxBytes: number, trusted: readonly string[] = []) {
+export function downloadImage(url: string, maxBytes?: number, trusted: readonly string[] = []) {
   return downloadFile(url, {
     noun: "image",
     maxBytes,

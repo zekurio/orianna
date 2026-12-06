@@ -6,7 +6,7 @@ import type { FluxerError } from "../fluxer.ts";
 import { CurrentGuild } from "../guild.ts";
 import { GuildAccess, type Permission } from "../permissions/rules.ts";
 import { Settings } from "../settings/settings.ts";
-import { MAX_SOUND_FILE_BYTES, SOUND_NAME } from "../web/rpc.ts";
+import { SOUND_NAME } from "../web/rpc.ts";
 import { Audio } from "./audio.ts";
 import { type SoundSummary, Sounds } from "./sounds.ts";
 import { Voice } from "./voice.ts";
@@ -104,13 +104,69 @@ export const mayEdit = (
     return yield* access.can(userId, "soundboard.add");
   });
 
-export interface NewSound {
+/** Human-readable file size, e.g. "8 MiB" or "512 KiB". */
+function formatBytes(bytes: number): string {
+  const mib = bytes / (1024 * 1024);
+  if (mib >= 1) return `${Number.isInteger(mib) ? mib : mib.toFixed(1)} MiB`;
+  return `${Math.ceil(bytes / 1024)} KiB`;
+}
+
+/** Checks that a file is non-empty and fits within the guild's limit, if set. */
+const checkFile = (file: Uint8Array, maxFileBytes: number): Effect.Effect<void, SoundProblem> => {
+  if (file.length === 0) {
+    return Effect.fail(new SoundProblem({ field: "file", message: "That file is empty." }));
+  }
+  if (maxFileBytes > 0 && file.length > maxFileBytes) {
+    return Effect.fail(
+      new SoundProblem({ field: "file", message: `That file is larger than ${formatBytes(maxFileBytes)}.` }),
+    );
+  }
+  return Effect.void;
+};
+
+/** How a sound's audio is cut and adjusted. */
+export interface AudioEdit {
+  readonly startMs: number;
+  readonly endMs: number | null;
+  readonly volume?: number;
+  readonly fadeInMs?: number;
+  readonly fadeOutMs?: number;
+  readonly trimSilence?: boolean;
+  readonly normalize?: boolean;
+}
+
+export interface NewSound extends AudioEdit {
   readonly name: string;
   readonly emoji: string | null;
   readonly file: Uint8Array;
-  readonly startMs: number;
-  readonly endMs: number | null;
 }
+
+export interface EditSoundChange {
+  readonly name: string;
+  readonly emoji: string | null;
+  /** Present when replacing or re-editing the sound's audio. */
+  readonly audio?: AudioEdit & {
+    /** New file bytes; omit or null to re-edit the sound's current audio. */
+    readonly file?: Uint8Array | null;
+  };
+}
+
+/** Transcodes `file` to a browser-playable MP3 preview for members who can add or edit sounds. */
+export const previewSound = (
+  userId: string,
+  file: Uint8Array,
+): Effect.Effect<Uint8Array, UserError | SoundProblem | FluxerError, SoundboardServices | Audio> =>
+  Effect.gen(function* () {
+    const config = yield* whileOn;
+    const access = yield* GuildAccess;
+    const canPreview =
+      (yield* access.can(userId, "soundboard.add")) || (yield* access.can(userId, "soundboard.manage"));
+    if (!canPreview) return yield* refuse(ADD);
+    yield* checkFile(file, config.maxFileBytes);
+    return yield* (yield* Audio)
+      .preview(file)
+      .pipe(Effect.catchTag("UserError", (err) => new SoundProblem({ field: "file", message: err.message })));
+  });
 
 /** Adds a sound. `cut` says it was cut to `maxSeconds`. */
 export const addSound = (
@@ -129,18 +185,22 @@ export const addSound = (
 
     const sounds = yield* Sounds;
     const count = yield* sounds.count;
-    if (count >= config.maxSounds) {
+    if (config.maxSounds > 0 && count >= config.maxSounds) {
       return yield* refuse(`The server has as many sounds as it keeps (${config.maxSounds}). Delete one first.`);
     }
-    if (sound.file.length === 0) {
-      return yield* new SoundProblem({ field: "file", message: "That file is empty." });
-    }
-    if (sound.file.length > MAX_SOUND_FILE_BYTES) {
-      return yield* new SoundProblem({ field: "file", message: "That file is larger than 8 MiB." });
-    }
+    yield* checkFile(sound.file, config.maxFileBytes);
 
     const prepared = yield* (yield* Audio)
-      .prepare(sound.file, { startMs: sound.startMs, endMs: sound.endMs, maxSeconds: config.maxSeconds })
+      .prepare(sound.file, {
+        startMs: sound.startMs,
+        endMs: sound.endMs,
+        maxSeconds: config.maxSeconds,
+        volume: sound.volume,
+        fadeInMs: sound.fadeInMs,
+        fadeOutMs: sound.fadeOutMs,
+        trimSilence: sound.trimSilence,
+        normalize: sound.normalize,
+      })
       .pipe(Effect.catchTag("UserError", (err) => new SoundProblem({ field: "file", message: err.message })));
 
     const added = yield* sounds
@@ -156,14 +216,14 @@ export const addSound = (
     return { sound: added, cut: prepared.cut };
   });
 
-/** Renames a sound and sets its emoji. */
+/** Renames a sound, sets its emoji, and optionally edits or replaces its audio. */
 export const editSound = (
   userId: string,
   id: number,
-  change: { readonly name: string; readonly emoji: string | null },
-): Effect.Effect<SoundSummary, UserError | SoundProblem | FluxerError, SoundboardServices> =>
+  change: EditSoundChange,
+): Effect.Effect<SoundSummary, UserError | SoundProblem | FluxerError, SoundboardServices | Audio> =>
   Effect.gen(function* () {
-    yield* whileOn;
+    const config = yield* whileOn;
     const sounds = yield* Sounds;
     const sound = yield* sounds.byId(id);
     if (!sound) return yield* refuse(NO_SUCH_SOUND);
@@ -171,8 +231,35 @@ export const editSound = (
 
     const name = yield* checkName(change.name);
     const emoji = yield* checkEmoji(change.emoji);
+
+    let preparedAudio: { readonly audio: Uint8Array; readonly durationMs: number; readonly peaks: readonly number[] } | undefined;
+    if (change.audio) {
+      let source: Uint8Array;
+      if (change.audio.file) {
+        yield* checkFile(change.audio.file, config.maxFileBytes);
+        source = change.audio.file;
+      } else {
+        const full = yield* sounds.withAudio(id);
+        if (!full) return yield* refuse(NO_SUCH_SOUND);
+        source = new Uint8Array(full.audio);
+      }
+      const prepared = yield* (yield* Audio)
+        .prepare(source, {
+          startMs: change.audio.startMs,
+          endMs: change.audio.endMs,
+          maxSeconds: config.maxSeconds,
+          volume: change.audio.volume,
+          fadeInMs: change.audio.fadeInMs,
+          fadeOutMs: change.audio.fadeOutMs,
+          trimSilence: change.audio.trimSilence,
+          normalize: change.audio.normalize,
+        })
+        .pipe(Effect.catchTag("UserError", (err) => new SoundProblem({ field: "file", message: err.message })));
+      preparedAudio = { audio: prepared.audio, durationMs: prepared.durationMs, peaks: prepared.peaks };
+    }
+
     const edited = yield* sounds
-      .edit(id, { name, emoji })
+      .edit(id, { name, emoji, audio: preparedAudio })
       .pipe(Effect.catchTag("SoundNameTaken", () => taken(name)));
     if (!edited) return yield* refuse(NO_SUCH_SOUND);
     return edited;

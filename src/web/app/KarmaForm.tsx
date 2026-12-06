@@ -46,9 +46,6 @@ import { KarmaSettingsSkeleton } from "./Karma.tsx";
 
 const ROOT = "/karma";
 
-/** As many as the settings take. */
-const MAX_EMOJI = 20;
-
 /** `<@id>`, `<@!id>` or a bare ID, as `!karma` takes them. */
 const MEMBER = /^(?:<@!?(\d+)>|(\d+))$/;
 
@@ -312,7 +309,6 @@ function EmojiList(props: {
         variant="outline"
         size="sm"
         class="self-start"
-        disabled={props.value.length >= MAX_EMOJI}
         onClick={() => props.onChange([...props.value, ""])}
       >
         <PlusIcon />

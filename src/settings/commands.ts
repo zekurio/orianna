@@ -9,8 +9,6 @@ import { embedPages } from "../messages/body.ts";
 import { timestamp } from "../polls/service.ts";
 import { Settings, type SettingsChange } from "./settings.ts";
 
-/** Far more than any settings file needs. */
-const MAX_BYTES = 1024 * 1024;
 /** Room for problems in a reply, which holds 2000 characters. */
 const PROBLEMS_MAX = 1700;
 const LOG_SIZE = 30;
@@ -53,7 +51,6 @@ export const settingsCommands = Effect.fnUntraced(function* () {
         const { client } = yield* Fluxer;
         const bytes = yield* downloadFile(file.url, {
           noun: "file",
-          maxBytes: MAX_BYTES,
           trusted: [client.instance.endpoints.media, file.url],
         }).pipe(Effect.provideContext(http));
         const raw = yield* parseJson(bytes);

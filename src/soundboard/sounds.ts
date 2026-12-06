@@ -50,7 +50,15 @@ export class Sounds extends Context.Service<
     /** Undefined when there's no such sound. */
     readonly edit: (
       id: number,
-      change: { readonly name: string; readonly emoji: string | null },
+      change: {
+        readonly name: string;
+        readonly emoji: string | null;
+        readonly audio?: {
+          readonly audio: Uint8Array;
+          readonly durationMs: number;
+          readonly peaks: readonly number[];
+        };
+      },
     ) => Effect.Effect<SoundSummary | undefined, SoundNameTaken>;
     /** False when there was no such sound. */
     readonly remove: (id: number) => Effect.Effect<boolean>;
@@ -131,7 +139,17 @@ export class Sounds extends Context.Service<
             if (taken) return yield* new SoundNameTaken({ name: change.name });
             return db
               .update(sounds)
-              .set({ name: change.name, emoji: change.emoji })
+              .set({
+                name: change.name,
+                emoji: change.emoji,
+                ...(change.audio
+                  ? {
+                      audio: Buffer.from(change.audio.audio),
+                      durationMs: change.audio.durationMs,
+                      peaks: [...change.audio.peaks],
+                    }
+                  : {}),
+              })
               .where(and(eq(sounds.guildId, guildId), eq(sounds.id, id)))
               .returning(SUMMARY)
               .get();

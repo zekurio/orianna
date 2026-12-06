@@ -6,7 +6,6 @@ import { downloadFile } from "../download.ts";
 import { Fluxer } from "../fluxer.ts";
 import { ACCENT, type MessageBody } from "../messages/body.ts";
 import { Settings } from "../settings/settings.ts";
-import { MAX_SOUND_FILE_BYTES } from "../web/rpc.ts";
 import { Audio } from "./audio.ts";
 import {
   addSound,
@@ -98,7 +97,10 @@ export const soundCommands = Effect.fnUntraced(function* () {
                 title: "Sounds",
                 description: lines.slice(i, i + PAGE_SIZE).join("\n"),
                 color: ACCENT,
-                footer: `${all.length} of ${config.maxSounds} sounds`,
+                footer:
+                  config.maxSounds > 0
+                    ? `${all.length} of ${config.maxSounds} sounds`
+                    : `${all.length} ${all.length === 1 ? "sound" : "sounds"}`,
               },
             ],
           });
@@ -131,7 +133,7 @@ export const soundCommands = Effect.fnUntraced(function* () {
         const trusted = file.linked ? [media] : [media, file.url];
         const data = yield* downloadFile(file.url, {
           noun: "sound",
-          maxBytes: MAX_SOUND_FILE_BYTES,
+          maxBytes: config.maxFileBytes > 0 ? config.maxFileBytes : undefined,
           trusted,
         }).pipe(Effect.provideContext(http));
 

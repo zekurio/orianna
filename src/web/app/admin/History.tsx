@@ -29,9 +29,6 @@ import { ADMIN_KEYS, type SectionProps } from "./shared.tsx";
 // The settings as a file, like `!settings export` and `import`, and who
 // changed them lately, like `!settings log`.
 
-/** The settings file, as large as `!settings import` takes. */
-const MAX_FILE_BYTES = 1024 * 1024;
-
 export function HistorySection(props: SectionProps) {
   const file = useSettingsFile(() => props.settings);
   return (
@@ -65,7 +62,6 @@ function useSettingsFile(settings: () => SectionProps["settings"]) {
     const file = event.currentTarget.files?.[0];
     event.currentTarget.value = "";
     if (!file) return;
-    if (file.size > MAX_FILE_BYTES) return toast.error("That file is over 1 MiB.");
     try {
       setPending({ name: file.name, document: JSON.parse(await file.text()) });
     } catch (err) {

@@ -70,7 +70,6 @@ export function GeneralSection(props: SectionProps) {
               onInput={(event) => setDraft((d) => {
                 d.prefix = event.currentTarget.value;
               })}
-              maxlength={16}
               autocomplete="off"
               spellcheck="false"
               aria-invalid={prefixProblem() ? "true" : undefined}

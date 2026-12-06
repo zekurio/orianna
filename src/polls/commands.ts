@@ -10,7 +10,7 @@ const LIST_PAGE_SIZE = 10;
  * `!poll` starts a poll, `!polls` lists the open ones. Polls without a
  * duration run for `defaultHours`.
  */
-export function pollCommands(community: CommunityPolls, defaultHours: number): CommandEntry[] {
+export function pollCommands(community: CommunityPolls, defaultHours: number, maxHours: number): CommandEntry[] {
   const poll = defineCommand({
     name: "poll",
     description: "Start a poll.",
@@ -36,7 +36,7 @@ export function pollCommands(community: CommunityPolls, defaultHours: number): C
           },
           {
             name: "duration",
-            description: `Like \`3h\` or \`2d\`, up to 4 weeks. Defaults to ${plural(defaultHours, "hour")}`,
+            description: `Like \`3h\` or \`2d\`${maxHours > 0 ? `, up to ${plural(maxHours, "hour")}` : ""}. Defaults to ${plural(defaultHours, "hour")}`,
             required: false,
           },
           {

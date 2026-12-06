@@ -354,7 +354,9 @@ function Board(props: {
           </Select>
           <Show when={props.board.canAdd}>
             <span class="ml-auto text-sm text-muted-foreground tabular-nums">
-              {props.board.sounds.length} of {props.board.config.maxSounds} sounds
+              {props.board.config.maxSounds > 0
+                ? `${props.board.sounds.length} of ${props.board.config.maxSounds} sounds`
+                : `${props.board.sounds.length} ${props.board.sounds.length === 1 ? "sound" : "sounds"}`}
             </span>
           </Show>
         </div>
@@ -529,6 +531,20 @@ const speaker = typeof Audio === "undefined" ? undefined : new Audio();
 /** Each sound's audio, fetched once, as an object URL. */
 const fetched = new Map<string, Promise<string | null>>();
 
+/** Drops cached browser audio after a sound's audio is edited or replaced. */
+function dropCachedAudio(guildId: string, soundId: number): void {
+  const key = `${guildId}:${soundId}`;
+  const existing = fetched.get(key);
+  if (existing) {
+    fetched.delete(key);
+    void existing.then((url) => url && URL.revokeObjectURL(url));
+  }
+  if (listening()?.soundId === soundId) {
+    speaker?.pause();
+    listen(null);
+  }
+}
+
 /** Plays a sound in the browser, for the member only. */
 function useListen() {
   const guild = useGuild();
@@ -572,8 +588,9 @@ const TITLES: Record<FormDialog["kind"], string> = {
   settings: "Soundboard settings",
 };
 
-/** The dialogs for adding, renaming and deleting sounds, and for the settings. */
+/** The dialogs for adding, editing and deleting sounds, and for the settings. */
 function Dialogs(props: { board: Soundboard }) {
+  const guild = useGuild();
   // The forms' code loads with the page, so a dialog opens without a wait.
   onSettled(() => void loadForms());
   const open = () => {
@@ -592,7 +609,10 @@ function Dialogs(props: { board: Soundboard }) {
   return (
     <>
       <Dialog open={open()} onOpenChange={(open) => !open && closeDialog()}>
-        <DialogContent class={form()?.kind === "add" ? "sm:max-w-xl" : "sm:max-w-md"} aria-describedby={undefined}>
+        <DialogContent
+          class={form()?.kind === "add" || form()?.kind === "edit" ? "sm:max-w-xl" : "sm:max-w-md"}
+          aria-describedby={undefined}
+        >
           <Show when={form()}>
             {(form) => (
               <>
@@ -605,7 +625,14 @@ function Dialogs(props: { board: Soundboard }) {
                       <AddSoundForm board={props.board} onDone={closeDialog} />
                     </Match>
                     <Match when={editing()}>
-                      {(sound) => <EditSoundForm board={props.board} sound={sound()} onDone={closeDialog} />}
+                      {(sound) => (
+                        <EditSoundForm
+                          board={props.board}
+                          sound={sound()}
+                          onAudioChanged={(id) => dropCachedAudio(guild().id, id)}
+                          onDone={closeDialog}
+                        />
+                      )}
                     </Match>
                     <Match when={form().kind === "settings"}>
                       <SoundboardSettings board={props.board} onDone={closeDialog} />

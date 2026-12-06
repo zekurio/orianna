@@ -10,7 +10,8 @@ const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 export interface DownloadOptions {
   /** What the file is, in messages to the member, e.g. "image". */
   noun: string;
-  maxBytes: number;
+  /** Maximum file size in bytes; omit or 0 for no limit. */
+  maxBytes?: number;
   /** Origins that skip the public internet check; see {@link downloadFile}. */
   trusted?: readonly string[];
   /**
@@ -22,7 +23,7 @@ export interface DownloadOptions {
 
 /**
  * Downloads an attached or linked file, refusing anything larger than
- * `maxBytes`. Every failure is a UserError the member can read.
+ * `maxBytes` when set. Every failure is a UserError the member can read.
  *
  * The bot only connects to hosts on the public internet, at every redirect,
  * so a member can't use it to look around its own machine or network. A host
@@ -32,8 +33,9 @@ export const downloadFile = Effect.fn("downloadFile")(function* (
   url: string,
   { noun, maxBytes, trusted = [], check }: DownloadOptions,
 ) {
+  const limit = maxBytes !== undefined && maxBytes > 0 ? maxBytes : undefined;
   const tooLarge = () =>
-    new UserError({ message: `That ${noun} is too large; the limit is ${formatKiB(maxBytes)}.` });
+    new UserError({ message: `That ${noun} is too large; the limit is ${formatKiB(limit!)}.` });
 
   return yield* Effect.gen(function* () {
     const response = yield* fetchPublic(url, trusted);
@@ -52,7 +54,7 @@ export const downloadFile = Effect.fn("downloadFile")(function* (
         checked = true;
         const problem = check?.problem(concat(chunks, length));
         if (problem) return refuse(problem);
-        return declared > maxBytes ? Effect.fail(tooLarge()) : Effect.void;
+        return limit !== undefined && declared > limit ? Effect.fail(tooLarge()) : Effect.void;
       });
 
     if (!check) yield* checkHead();
@@ -61,7 +63,7 @@ export const downloadFile = Effect.fn("downloadFile")(function* (
         chunks.push(chunk);
         length += chunk.length;
         if (!checked && length >= check!.bytes) yield* checkHead();
-        if (length > maxBytes) return yield* Effect.fail(tooLarge());
+        if (limit !== undefined && length > limit) return yield* Effect.fail(tooLarge());
       }),
     );
     if (!checked) yield* checkHead();

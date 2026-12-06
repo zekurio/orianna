@@ -8,7 +8,6 @@ import type { FluxerError } from "../fluxer.ts";
 import { defuseEveryone } from "../messages/body.ts";
 import { GuildAccess } from "../permissions/rules.ts";
 import { type Poll, type PollHandler, PollService, type Tally, timestamp } from "../polls/service.ts";
-import { SOURCE_MAX_BYTES } from "./image.ts";
 import { ImageMagick, type ProcessedImage, pieceCount } from "./process.ts";
 
 export type Proposal = typeof proposals.$inferSelect;
@@ -316,7 +315,7 @@ export const makeExpressionProposals = Effect.fnUntraced(function* (
     // time can't get past the limit while their images are processed.
     const inWorks = preparing.get(proposerId) ?? 0;
     const open = pending().filter((p) => p.proposal.proposerId === proposerId).length + inWorks;
-    if (open >= config.maxOpenPerUser) {
+    if (config.maxOpenPerUser > 0 && open >= config.maxOpenPerUser) {
       return yield* refuse(
         `You already have ${open} open ${kind.noun} proposals; wait for one to finish first.`,
       );
@@ -751,8 +750,6 @@ export const makeExpressionProposals = Effect.fnUntraced(function* (
 
   return {
     kind,
-    /** Largest image worth downloading. */
-    downloadLimit: Math.max(SOURCE_MAX_BYTES, config.maxImageBytes),
     pending,
     describe,
     propose,
