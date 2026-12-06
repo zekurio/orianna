@@ -17,6 +17,7 @@ import {
   stopSounds,
 } from "./manage.ts";
 import { type SoundSummary, Sounds } from "./sounds.ts";
+import { soundKey } from "../web/rpc.ts";
 import { Voice } from "./voice.ts";
 
 // `!sound`: play a sound in the voice channel the member is in, and the
@@ -26,9 +27,6 @@ import { Voice } from "./voice.ts";
 const PAGE_SIZE = 20;
 
 const OFF = "The soundboard is off in this server.";
-
-/** The name a sound is kept and looked up under. */
-const key = (input: string) => input.trim().toLowerCase();
 
 /** A length, like "2.1". */
 const seconds = (ms: number) => (ms / 1000).toFixed(1);
@@ -60,12 +58,12 @@ export const soundCommands = Effect.fnUntraced(function* () {
   const play = defineCommand({
     name: "sound",
     description: "Play a sound in the voice channel you're in.",
-    options: [{ name: "name", description: "The sound to play", type: "string" }] as const,
+    options: [{ name: "name", description: "The sound to play", type: "string", rest: true }] as const,
     permission: "soundboard.play",
     run: (ctx) =>
       Effect.gen(function* () {
         const { prefix } = yield* Settings.current;
-        const name = key(ctx.options.name);
+        const name = soundKey(ctx.options.name);
         const sound = yield* sounds.byName(name);
         if (!sound) return yield* refuse(noSuchSound(name, prefix));
         const played = yield* serve(playSound(ctx.userId, sound));
@@ -113,7 +111,7 @@ export const soundCommands = Effect.fnUntraced(function* () {
     name: "add",
     description: "Add a sound from an audio file. Longer files are cut to the soundboard's length.",
     options: [
-      { name: "name", description: "What to call the sound", type: "string" },
+      { name: "name", description: "What to call the sound, in quotes if it has spaces", type: "string" },
       { name: "file", description: "The audio file, or a link to one", type: "attachment" },
       { name: "emoji", description: "An emoji to show with the sound", type: "string", required: false },
     ] as const,
@@ -159,14 +157,14 @@ export const soundCommands = Effect.fnUntraced(function* () {
     name: "rename",
     description: "Rename a sound.",
     options: [
-      { name: "name", description: "The sound's name", type: "string" },
-      { name: "new", description: "The new name", type: "string" },
+      { name: "name", description: "The sound's name, in quotes if it has spaces", type: "string" },
+      { name: "new", description: "The new name, in quotes if it has spaces", type: "string" },
     ] as const,
     permission: "soundboard.add",
     run: (ctx) =>
       Effect.gen(function* () {
         const { prefix } = yield* Settings.current;
-        const name = key(ctx.options.name);
+        const name = soundKey(ctx.options.name);
         const sound = yield* sounds.byName(name);
         if (!sound) return yield* refuse(noSuchSound(name, prefix));
         const edited = yield* serve(
@@ -180,7 +178,7 @@ export const soundCommands = Effect.fnUntraced(function* () {
     name: "emoji",
     description: "Set the emoji a sound shows, or take it off.",
     options: [
-      { name: "name", description: "The sound's name", type: "string" },
+      { name: "name", description: "The sound's name, in quotes if it has spaces", type: "string" },
       {
         name: "emoji",
         description: "The emoji; leave it out to take the current one off",
@@ -192,7 +190,7 @@ export const soundCommands = Effect.fnUntraced(function* () {
     run: (ctx) =>
       Effect.gen(function* () {
         const { prefix } = yield* Settings.current;
-        const name = key(ctx.options.name);
+        const name = soundKey(ctx.options.name);
         const sound = yield* sounds.byName(name);
         if (!sound) return yield* refuse(noSuchSound(name, prefix));
         const edited = yield* serve(
@@ -207,12 +205,12 @@ export const soundCommands = Effect.fnUntraced(function* () {
   const remove = defineCommand({
     name: "remove",
     description: "Delete a sound.",
-    options: [{ name: "name", description: "The sound's name", type: "string" }] as const,
+    options: [{ name: "name", description: "The sound's name", type: "string", rest: true }] as const,
     permission: "soundboard.add",
     run: (ctx) =>
       Effect.gen(function* () {
         const { prefix } = yield* Settings.current;
-        const name = key(ctx.options.name);
+        const name = soundKey(ctx.options.name);
         const sound = yield* sounds.byName(name);
         if (!sound) return yield* refuse(noSuchSound(name, prefix));
         yield* serve(removeSound(ctx.userId, sound.id));

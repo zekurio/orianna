@@ -19,11 +19,13 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
 import {
-  SOUND_NAME,
+  isSoundName,
+  SOUND_NAME_RULE,
   type SoundAudioEdit,
   type Soundboard,
   SoundboardInput,
   type SoundInfo,
+  soundKey,
 } from "../../rpc.ts";
 import { numberValue, type Problems, problemAt } from "../admin/shared.tsx";
 import { Api, failureMessage, SOUND_KEYS } from "../api.ts";
@@ -42,24 +44,26 @@ import {
 // Adding and editing both show the interactive waveform editor so members can
 // listen, trim, adjust volume and fades, zoom into longer tracks, and toggle
 // silence removal or loudness normalization before saving.
+//
+// A form that saved stays busy while its dialog fades out, so its buttons
+// don't change under the member; it's gone once the dialog has closed.
 
 type SoundField = "name" | "emoji" | "file";
 type FieldProblems = Partial<Record<SoundField, string>>;
 
-const BAD_NAME = "Use up to 32 lowercase letters, digits, - and _, starting with a letter or digit.";
 const MIB = 1024 * 1024;
 
-/** A name members can type, made from a file's name, like `sad-trombone` from `Sad Trombone.mp3`. */
+/** A name members can type, made from a file's name, like `sad trombone` from `Sad Trombone (1).mp3`. */
 function nameFrom(filename: string): string {
-  return filename
-    .replace(/\.[^.]+$/, "")
-    .toLowerCase()
-    .normalize("NFKD")
-    .replace(/[^a-z0-9_-]+/g, "-")
-    .replace(/^[-_]+|[-_]+$/g, "")
-    .replace(/-{2,}/g, "-")
-    .slice(0, 32)
-    .replace(/[-_]+$/, "");
+  const name = soundKey(
+    filename
+      .replace(/\.[^.]+$/, "")
+      .normalize("NFC")
+      // Like the " (1)" of a second download.
+      .replace(/\(\d+\)/g, " ")
+      .replace(/[^\p{L}\p{M}\p{N} _.,'’!?&+()-]+/gu, " "),
+  );
+  return [...name].slice(0, 32).join("").trim();
 }
 
 function formatBytes(bytes: number): string {
@@ -170,10 +174,10 @@ export function AddSoundForm(props: { board: Soundboard; onDone: () => void }) {
     event.preventDefault();
     if (busy()) return;
     const chosen = file();
-    const trimmed = name().trim().toLowerCase();
+    const trimmed = soundKey(name());
     const found: FieldProblems = {
       file: chosen ? problems().file : "Choose a file first.",
-      name: SOUND_NAME.test(trimmed) ? undefined : BAD_NAME,
+      name: isSoundName(trimmed) ? undefined : SOUND_NAME_RULE,
     };
     if (!chosen || found.file || found.name) return setProblems(found);
     preview.stop();
@@ -189,8 +193,8 @@ export function AddSoundForm(props: { board: Soundboard; onDone: () => void }) {
       },
       reactivityKeys: SOUND_KEYS,
     });
-    setBusy(false);
     if (Exit.isFailure(exit)) {
+      setBusy(false);
       const rejected = rejectionOf(exit.cause);
       if (rejected) {
         setProblems({ [rejected.field]: rejected.message });
@@ -567,8 +571,8 @@ export function EditSoundForm(props: {
   const submit = async (event: SubmitEvent) => {
     event.preventDefault();
     if (busy()) return;
-    const trimmed = name().trim().toLowerCase();
-    if (!SOUND_NAME.test(trimmed)) return setProblems({ name: BAD_NAME });
+    const trimmed = soundKey(name());
+    if (!isSoundName(trimmed)) return setProblems({ name: SOUND_NAME_RULE });
     preview.stop();
     setBusy(true);
 
@@ -593,8 +597,8 @@ export function EditSoundForm(props: {
       },
       reactivityKeys: SOUND_KEYS,
     });
-    setBusy(false);
     if (Exit.isFailure(exit)) {
+      setBusy(false);
       const rejected = rejectionOf(exit.cause);
       if (rejected) {
         setProblems({ [rejected.field]: rejected.message });
@@ -706,6 +710,9 @@ export function SoundboardSettings(props: { board: Soundboard; onDone: () => voi
   const disable = useAtomSet(Api.mutation("disableSoundboard"), { mode: "promiseExit" });
   // What was saved when the form opened.
   const [draft, setDraft] = createSignal<SoundboardInput>(untrack(() => props.board.config));
+  // Saving turns the soundboard on before the dialog has faded out, which
+  // would swap the buttons under it, so the form keeps what it opened on.
+  const wasOn = untrack(() => props.board.on);
   const [submitted, setSubmitted] = createSignal(false);
   const [rejected, setRejected] = createSignal<Problems>([]);
   const [busy, setBusy] = createSignal(false);
@@ -723,8 +730,8 @@ export function SoundboardSettings(props: { board: Soundboard; onDone: () => voi
     if (checkSettings(soundboard).length > 0) return setSubmitted(true);
     setBusy(true);
     const exit = await save({ payload: { guildId: guild().id, soundboard }, reactivityKeys: SOUND_KEYS });
-    setBusy(false);
     if (Exit.isFailure(exit)) {
+      setBusy(false);
       const failure = Cause.squash(exit.cause) as { _tag?: string; problems?: readonly string[] };
       if (failure._tag === "SettingsRejected" && failure.problems) {
         setRejected(failure.problems);
@@ -732,15 +739,17 @@ export function SoundboardSettings(props: { board: Soundboard; onDone: () => voi
       }
       return toast.error(failureMessage(exit.cause));
     }
-    toast.success(props.board.on ? "Saved the soundboard" : "The soundboard is on");
+    toast.success(wasOn ? "Saved the soundboard" : "The soundboard is on");
     props.onDone();
   };
 
   const turnOff = async () => {
     setBusy(true);
     const exit = await disable({ payload: { guildId: guild().id }, reactivityKeys: SOUND_KEYS });
-    setBusy(false);
-    if (Exit.isFailure(exit)) return toast.error(failureMessage(exit.cause));
+    if (Exit.isFailure(exit)) {
+      setBusy(false);
+      return toast.error(failureMessage(exit.cause));
+    }
     toast.success("The soundboard is off", { description: "Its sounds stay for when it's back on." });
     props.onDone();
   };
@@ -821,7 +830,7 @@ export function SoundboardSettings(props: { board: Soundboard; onDone: () => voi
         </Show>
       </FieldGroup>
       <DialogFooter>
-        <Show when={props.board.on}>
+        <Show when={wasOn}>
           <Button variant="destructive" class="sm:mr-auto" disabled={busy()} onClick={turnOff}>
             <ProhibitIcon />
             Turn off
@@ -835,7 +844,7 @@ export function SoundboardSettings(props: { board: Soundboard; onDone: () => voi
           <Show when={busy()} fallback={<FloppyDiskIcon />}>
             <Spinner />
           </Show>
-          {busy() ? "Saving…" : props.board.on ? "Save" : "Turn on"}
+          {busy() ? "Saving…" : wasOn ? "Save" : "Turn on"}
         </Button>
       </DialogFooter>
     </form>

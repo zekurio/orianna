@@ -34,6 +34,9 @@
       },
     },
   },
+  "patchedDependencies": {
+    "@fluxerjs/voice@3.4.0": "patches/@fluxerjs%2Fvoice@3.4.0.patch",
+  },
   "packages": {
     "@bufbuild/protobuf": ["@bufbuild/protobuf@1.10.1", "", {}, "sha512-wJ8ReQbHxsAfXhrf9ixl0aYbZorRuOWpBNzm8pL8ftmSxQx/wnJD5Eg861NwJU/czy2VXFIebCeZnZrI9rktIQ=="],
 

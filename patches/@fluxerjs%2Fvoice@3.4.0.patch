@@ -1,0 +1,208 @@
+diff --git a/dist/index.js b/dist/index.js
+index 145a8787128daccc84ffc0c1d6dae4d16153f1c3..78b3f0a13a1e12628d49abab5430b57805ec0d09 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -1307,6 +1307,9 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
+    */
+   async play(urlOrStream) {
+     this.stop();
++    // Its callbacks leave the connection alone once a later stop() or play() takes over.
++    const generation = this._audioGeneration;
++    const superseded = () => generation !== this._audioGeneration;
+     if (!this.room?.isConnected) {
+       this.emit("error", new Error("LiveKit: not connected"));
+       return;
+@@ -1348,11 +1351,16 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
+     const options = new import_rtc_node.TrackPublishOptions();
+     options.source = import_rtc_node.TrackSource.SOURCE_MICROPHONE;
+     await this.room.localParticipant.publishTrack(track, options);
++    if (superseded()) {
++      inputStream.destroy?.();
++      return;
++    }
+     const demuxer = new import_prism_media.opus.WebmDemuxer();
+     inputStream.pipe(demuxer);
+     this.currentStream = demuxer;
+     const decoder = new import_opus_decoder.OpusDecoder({ sampleRate: SAMPLE_RATE, channels: CHANNELS });
+     await decoder.ready;
++    if (superseded()) return;
+     this._playing = true;
+     let sampleBuffer = new Int16Array(0);
+     let opusBuffer = new Uint8Array(0);
+@@ -1368,7 +1376,7 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
+         newBuffer.set(sampleBuffer);
+         newBuffer.set(int16, sampleBuffer.length);
+         sampleBuffer = newBuffer;
+-        while (sampleBuffer.length >= FRAME_SAMPLES && this._playing && source) {
++        while (sampleBuffer.length >= FRAME_SAMPLES && this._playing && !superseded() && source) {
+           const rawSamples = sampleBuffer.subarray(0, FRAME_SAMPLES);
+           sampleBuffer = sampleBuffer.subarray(FRAME_SAMPLES).slice();
+           const outSamples = applyVolumeToInt16(rawSamples, this._volume);
+@@ -1389,14 +1397,14 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
+     const drainOpusQueue = async () => {
+       if (processing || opusFrameQueue.length === 0) return;
+       processing = true;
+-      while (opusFrameQueue.length > 0 && this._playing && source) {
++      while (opusFrameQueue.length > 0 && this._playing && !superseded() && source) {
+         const frame = opusFrameQueue.shift();
+         await processOneOpusFrame(frame);
+       }
+       processing = false;
+     };
+     demuxer.on("data", (chunk) => {
+-      if (!this._playing) return;
++      if (!this._playing || superseded()) return;
+       if (firstChunk) {
+         this.audioDebug("first audio chunk received", { size: chunk.length });
+         firstChunk = false;
+@@ -1414,6 +1422,7 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
+     });
+     demuxer.on("error", (err) => {
+       this.audioDebug("demuxer error", { error: err.message });
++      if (superseded()) return;
+       this._playing = false;
+       this.currentStream = null;
+       this.emit("error", err);
+@@ -1421,11 +1430,11 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
+     demuxer.on("end", async () => {
+       _streamEnded = true;
+       this.audioDebug("stream ended", { framesCaptured });
+-      while ((processing || opusFrameQueue.length > 0) && this._playing && source && !source.closed) {
++      while ((processing || opusFrameQueue.length > 0) && this._playing && !superseded() && source && !source.closed) {
+         await drainOpusQueue();
+         await new Promise((r) => setTimeout(r, 10));
+       }
+-      while (sampleBuffer.length >= FRAME_SAMPLES && this._playing && source) {
++      while (sampleBuffer.length >= FRAME_SAMPLES && this._playing && !superseded() && source) {
+         const rawSamples = sampleBuffer.subarray(0, FRAME_SAMPLES);
+         sampleBuffer = sampleBuffer.subarray(FRAME_SAMPLES).slice();
+         const outSamples = applyVolumeToInt16(rawSamples, this._volume);
+@@ -1433,7 +1442,7 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
+         await source.captureFrame(audioFrame);
+         framesCaptured++;
+       }
+-      if (sampleBuffer.length > 0 && this._playing && source) {
++      if (sampleBuffer.length > 0 && this._playing && !superseded() && source) {
+         const padded = new Int16Array(FRAME_SAMPLES);
+         padded.set(sampleBuffer);
+         const outSamples = applyVolumeToInt16(padded, this._volume);
+@@ -1441,6 +1450,7 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
+         await source.captureFrame(audioFrame);
+         framesCaptured++;
+       }
++      if (superseded()) return;
+       this.audioDebug("playback complete", { framesCaptured });
+       this._playing = false;
+       this.currentStream = null;
+@@ -1488,6 +1498,7 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
+   }
+   /** Stop playback and clear both audio and video tracks. */
+   stop() {
++    this._audioGeneration = (this._audioGeneration ?? 0) + 1;
+     this._playing = false;
+     this.stopVideo();
+     this.clearReceiveSubscriptions();
+diff --git a/dist/index.mjs b/dist/index.mjs
+index 3e6111ac2add647604114260ed7debde244ca014..c1ccc9eb2d032426f25423afc86e6a4dd37b3ffd 100644
+--- a/dist/index.mjs
++++ b/dist/index.mjs
+@@ -1277,6 +1277,9 @@ var LiveKitRtcConnection = class extends EventEmitter {
+    */
+   async play(urlOrStream) {
+     this.stop();
++    // Its callbacks leave the connection alone once a later stop() or play() takes over.
++    const generation = this._audioGeneration;
++    const superseded = () => generation !== this._audioGeneration;
+     if (!this.room?.isConnected) {
+       this.emit("error", new Error("LiveKit: not connected"));
+       return;
+@@ -1318,11 +1321,16 @@ var LiveKitRtcConnection = class extends EventEmitter {
+     const options = new TrackPublishOptions();
+     options.source = TrackSource.SOURCE_MICROPHONE;
+     await this.room.localParticipant.publishTrack(track, options);
++    if (superseded()) {
++      inputStream.destroy?.();
++      return;
++    }
+     const demuxer = new opus.WebmDemuxer();
+     inputStream.pipe(demuxer);
+     this.currentStream = demuxer;
+     const decoder = new OpusDecoder({ sampleRate: SAMPLE_RATE, channels: CHANNELS });
+     await decoder.ready;
++    if (superseded()) return;
+     this._playing = true;
+     let sampleBuffer = new Int16Array(0);
+     let opusBuffer = new Uint8Array(0);
+@@ -1338,7 +1346,7 @@ var LiveKitRtcConnection = class extends EventEmitter {
+         newBuffer.set(sampleBuffer);
+         newBuffer.set(int16, sampleBuffer.length);
+         sampleBuffer = newBuffer;
+-        while (sampleBuffer.length >= FRAME_SAMPLES && this._playing && source) {
++        while (sampleBuffer.length >= FRAME_SAMPLES && this._playing && !superseded() && source) {
+           const rawSamples = sampleBuffer.subarray(0, FRAME_SAMPLES);
+           sampleBuffer = sampleBuffer.subarray(FRAME_SAMPLES).slice();
+           const outSamples = applyVolumeToInt16(rawSamples, this._volume);
+@@ -1359,14 +1367,14 @@ var LiveKitRtcConnection = class extends EventEmitter {
+     const drainOpusQueue = async () => {
+       if (processing || opusFrameQueue.length === 0) return;
+       processing = true;
+-      while (opusFrameQueue.length > 0 && this._playing && source) {
++      while (opusFrameQueue.length > 0 && this._playing && !superseded() && source) {
+         const frame = opusFrameQueue.shift();
+         await processOneOpusFrame(frame);
+       }
+       processing = false;
+     };
+     demuxer.on("data", (chunk) => {
+-      if (!this._playing) return;
++      if (!this._playing || superseded()) return;
+       if (firstChunk) {
+         this.audioDebug("first audio chunk received", { size: chunk.length });
+         firstChunk = false;
+@@ -1384,6 +1392,7 @@ var LiveKitRtcConnection = class extends EventEmitter {
+     });
+     demuxer.on("error", (err) => {
+       this.audioDebug("demuxer error", { error: err.message });
++      if (superseded()) return;
+       this._playing = false;
+       this.currentStream = null;
+       this.emit("error", err);
+@@ -1391,11 +1400,11 @@ var LiveKitRtcConnection = class extends EventEmitter {
+     demuxer.on("end", async () => {
+       _streamEnded = true;
+       this.audioDebug("stream ended", { framesCaptured });
+-      while ((processing || opusFrameQueue.length > 0) && this._playing && source && !source.closed) {
++      while ((processing || opusFrameQueue.length > 0) && this._playing && !superseded() && source && !source.closed) {
+         await drainOpusQueue();
+         await new Promise((r) => setTimeout(r, 10));
+       }
+-      while (sampleBuffer.length >= FRAME_SAMPLES && this._playing && source) {
++      while (sampleBuffer.length >= FRAME_SAMPLES && this._playing && !superseded() && source) {
+         const rawSamples = sampleBuffer.subarray(0, FRAME_SAMPLES);
+         sampleBuffer = sampleBuffer.subarray(FRAME_SAMPLES).slice();
+         const outSamples = applyVolumeToInt16(rawSamples, this._volume);
+@@ -1403,7 +1412,7 @@ var LiveKitRtcConnection = class extends EventEmitter {
+         await source.captureFrame(audioFrame);
+         framesCaptured++;
+       }
+-      if (sampleBuffer.length > 0 && this._playing && source) {
++      if (sampleBuffer.length > 0 && this._playing && !superseded() && source) {
+         const padded = new Int16Array(FRAME_SAMPLES);
+         padded.set(sampleBuffer);
+         const outSamples = applyVolumeToInt16(padded, this._volume);
+@@ -1411,6 +1420,7 @@ var LiveKitRtcConnection = class extends EventEmitter {
+         await source.captureFrame(audioFrame);
+         framesCaptured++;
+       }
++      if (superseded()) return;
+       this.audioDebug("playback complete", { framesCaptured });
+       this._playing = false;
+       this.currentStream = null;
+@@ -1458,6 +1468,7 @@ var LiveKitRtcConnection = class extends EventEmitter {
+   }
+   /** Stop playback and clear both audio and video tracks. */
+   stop() {
++    this._audioGeneration = (this._audioGeneration ?? 0) + 1;
+     this._playing = false;
+     this.stopVideo();
+     this.clearReceiveSubscriptions();

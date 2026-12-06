@@ -211,8 +211,30 @@ export type SettingsChangeInfo = typeof SettingsChangeInfo.Type;
 /** How many slices a sound's waveform has; see `peaks` in src/db/schema.ts. */
 export const PEAKS = 48;
 
-/** What members type to play a sound: lowercase letters, digits, `-` and `_`. */
-export const SOUND_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+/** The characters a sound's name may have: letters of any language, digits, spaces and some punctuation. */
+const SOUND_NAME = /^[\p{L}\p{M}\p{N} _.,'’!?&+()-]+$/u;
+const SOUND_NAME_LENGTH = 32;
+
+/** What's wrong with a sound's name that {@link isSoundName} turns down. */
+export const SOUND_NAME_RULE = `Use up to ${SOUND_NAME_LENGTH} letters, digits, spaces and - _ . , ' ! ? & + ( ).`;
+
+/**
+ * A sound's name as it's kept and looked up: lowercase, with single spaces,
+ * and without the double quotes members put around a name with spaces.
+ */
+export function soundKey(input: string): string {
+  return input
+    .normalize("NFC")
+    .replace(/["“”„‟«»]/g, "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
+/** Whether a name from {@link soundKey} can be a sound's. Double quotes, backticks and markdown would trip up commands and replies. */
+export function isSoundName(name: string): boolean {
+  return SOUND_NAME.test(name) && [...name].length <= SOUND_NAME_LENGTH;
+}
 
 /** A sound on the soundboard. */
 export const SoundInfo = Schema.Struct({
@@ -432,8 +454,6 @@ export const WebRpcs = RpcGroup.make(
   }),
   /** Plays a sound in the member's voice channel, cutting off the one before. */
   Rpc.make("playSound", { payload: { guildId: GuildId, id: Schema.Number }, error: Refused }),
-  /** Stops what the bot is playing and leaves the voice channel. */
-  Rpc.make("stopSounds", { payload: { guildId: GuildId }, error: Refused }),
   /** Transcodes a file to a compact MP3 when the browser can't decode it for preview. */
   Rpc.make("previewSound", {
     payload: { guildId: GuildId, file: Schema.Uint8Array },

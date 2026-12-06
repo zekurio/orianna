@@ -39,5 +39,8 @@
     "drizzle-kit": "1.0.0-rc.5",
     "emojibase": "17",
     "typescript": "^7.0.2"
+  },
+  "patchedDependencies": {
+    "@fluxerjs/voice@3.4.0": "patches/@fluxerjs%2Fvoice@3.4.0.patch"
   }
 }

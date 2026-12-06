@@ -24,7 +24,6 @@ import {
   previewSound,
   removeSound,
   setSoundboard,
-  stopSounds,
   type SoundProblem,
 } from "../soundboard/manage.ts";
 import { type SoundSummary, Sounds } from "../soundboard/sounds.ts";
@@ -655,14 +654,6 @@ export const HandlersLive = WebRpcs.toLayer(
             yield* playSound(userId, sound);
           }),
         ).pipe(answer("playing a sound")),
-
-      stopSounds: () =>
-        inSoundboard(
-          Effect.gen(function* () {
-            const { userId } = yield* member;
-            yield* stopSounds(userId);
-          }),
-        ).pipe(answer("stopping the sounds")),
 
       previewSound: ({ file }) =>
         inSoundboard(

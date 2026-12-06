@@ -38,7 +38,6 @@ const ICONS = [
   "sign-out",
   "smiley",
   "speaker-high",
-  "speaker-slash",
   "spinner",
   "stop",
   "thumbs-up",

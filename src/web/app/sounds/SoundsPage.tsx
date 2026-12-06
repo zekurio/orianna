@@ -22,8 +22,6 @@ import {
   PencilSimpleIcon,
   PlusIcon,
   SpeakerHighIcon,
-  SpeakerSlashIcon,
-  StopIcon,
   TrashIcon,
   WaveformIcon,
 } from "@/components/icons";
@@ -55,7 +53,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
-import type { EmojiInfo, Soundboard, SoundboardVoice, SoundInfo } from "../../rpc.ts";
+import { type EmojiInfo, type Soundboard, type SoundboardVoice, type SoundInfo, soundKey } from "../../rpc.ts";
 import { Api, failureMessage, SOUND_KEYS, soundboardQuery, soundboardVoiceQuery } from "../api.ts";
 import { useSession } from "../App.tsx";
 import { useAtomRefresh, useAtomSet, useAtomValue } from "../atoms.ts";
@@ -94,6 +92,12 @@ const SoundboardSettings = lazy(() =>
 /** Who's in which voice channel changes while the page is open, so it's asked again this often. */
 const REFRESH_MS = 15_000;
 
+/**
+ * How long a sound may take to start before its pad says the bot is joining,
+ * so a quick answer, or a quick no, doesn't flash it.
+ */
+const JOINING_AFTER_MS = 400;
+
 /** With more sounds than this, a search box helps find one. */
 const SEARCH_FROM = 12;
 
@@ -130,7 +134,7 @@ export function SoundsPage() {
     <>
       <PageHeader
         title="Soundboard"
-        actions={<Show when={board()}>{(board) => <Actions board={board()} playing={playing()} />}</Show>}
+        actions={<Show when={board()}>{(board) => <Actions board={board()} />}</Show>}
       />
       <Switch fallback={<BoardSkeleton />}>
         <Match when={failed()}>
@@ -139,7 +143,7 @@ export function SoundsPage() {
         <Match when={board()}>
           {(board) => (
             <Show when={board().on} fallback={<Off canManage={board().canManage} />}>
-              <Board board={board()} voice={voice()} playing={playing()} onPlayed={refreshVoice} />
+              <Board board={board()} playing={playing()} onPlayed={refreshVoice} />
             </Show>
           )}
         </Match>
@@ -184,7 +188,7 @@ function usePlaying(board: () => Soundboard | undefined, voice: () => Soundboard
     const now = Date.now();
     return [startedHere(), remote()].find((p) => p && p.startedAt + p.durationMs > now) ?? null;
   });
-  // Once it's over, the pad and the stop button go back to how they were.
+  // Once it's over, the pad goes back to how it was.
   createEffect(current, (current) => {
     if (!current) return;
     const timer = setTimeout(
@@ -199,29 +203,9 @@ function usePlaying(board: () => Soundboard | undefined, voice: () => Soundboard
   return current;
 }
 
-function Actions(props: { board: Soundboard; playing: Playing | null }) {
-  const guild = useGuild();
-  const stop = useAtomSet(Api.mutation("stopSounds"), { mode: "promiseExit" });
-  const [stopping, setStopping] = createSignal(false);
-
-  const onStop = async () => {
-    setStopping(true);
-    const exit = await stop({ payload: { guildId: guild().id }, reactivityKeys: SOUND_KEYS });
-    setStopping(false);
-    if (Exit.isFailure(exit)) return toast.error(failureMessage(exit.cause));
-    play(null);
-  };
-
+function Actions(props: { board: Soundboard }) {
   return (
     <>
-      <Show when={props.board.on && props.board.canPlay && props.playing}>
-        <Button variant="outline" onClick={onStop} disabled={stopping()}>
-          <Show when={stopping()} fallback={<StopIcon />}>
-            <Spinner />
-          </Show>
-          Stop
-        </Button>
-      </Show>
       <Show when={props.board.canManage}>
         <Button
           variant="outline"
@@ -242,45 +226,8 @@ function Actions(props: { board: Soundboard; playing: Playing | null }) {
   );
 }
 
-/** Where the member's sounds play, or why they don't. */
-function VoiceStatus(props: { board: Soundboard; voice: SoundboardVoice | undefined }) {
-  const guild = useGuild();
-  const here = () => props.board.canPlay && !!props.voice?.voice;
-  return (
-    <Show when={props.voice} fallback={<TextSkeleton class="h-5 w-80 max-w-full" />}>
-      {(live) => (
-        <p class="flex max-w-[65ch] items-start gap-2.5 text-muted-foreground" aria-live="polite">
-          <Show when={here()} fallback={<SpeakerSlashIcon class="mt-[0.15em] shrink-0" />}>
-            <SpeakerHighIcon weight="fill" class="mt-[0.15em] shrink-0 text-primary" />
-          </Show>
-          <span>
-            <Switch
-              fallback={
-                <>Join a voice channel in {guild().name} to play sounds there. You can still listen to them here.</>
-              }
-            >
-              <Match when={!props.board.canPlay}>
-                You can listen to the sounds here. Playing them in voice takes the soundboard.play permission.
-              </Match>
-              <Match when={live().voice}>
-                {(channel) => (
-                  <>
-                    Sounds play in <strong class="font-medium text-foreground">{channel().name}</strong>, the voice
-                    channel you're in.
-                  </>
-                )}
-              </Match>
-            </Switch>
-          </span>
-        </p>
-      )}
-    </Show>
-  );
-}
-
 function Board(props: {
   board: Soundboard;
-  voice: SoundboardVoice | undefined;
   playing: Playing | null;
   /** After a sound was played from here, so the page asks the bot what plays. */
   onPlayed: () => void;
@@ -289,7 +236,7 @@ function Board(props: {
   const [query, setQuery] = createSignal("");
 
   const sounds = createMemo(() => {
-    const term = query().trim().toLowerCase();
+    const term = soundKey(query());
     const found = term ? props.board.sounds.filter((s) => s.name.includes(term)) : [...props.board.sounds];
     if (sort() === "plays") found.sort((a, b) => b.plays - a.plays || a.name.localeCompare(b.name));
     if (sort() === "newest") found.sort((a, b) => b.addedAt - a.addedAt);
@@ -300,34 +247,30 @@ function Board(props: {
     <Show
       when={props.board.sounds.length > 0}
       fallback={
-        <>
-          <VoiceStatus board={props.board} voice={props.voice} />
-          <Empty>
-            <EmptyHeader>
-              <EmptyMedia variant="icon">
-                <WaveformIcon />
-              </EmptyMedia>
-              <EmptyTitle>No sounds yet</EmptyTitle>
-              <EmptyDescription>
-                <Show when={props.board.canAdd} fallback="Sounds show up here once members add some.">
-                  Add one from any audio file, here or with <code>{guild().prefix}sound add</code>.
-                </Show>
-              </EmptyDescription>
-            </EmptyHeader>
-            <Show when={props.board.canAdd}>
-              <EmptyContent>
-                <Button onClick={() => openDialog({ kind: "add" })}>
-                  <PlusIcon />
-                  Add the first sound
-                </Button>
-              </EmptyContent>
-            </Show>
-          </Empty>
-        </>
+        <Empty>
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <WaveformIcon />
+            </EmptyMedia>
+            <EmptyTitle>No sounds yet</EmptyTitle>
+            <EmptyDescription>
+              <Show when={props.board.canAdd} fallback="Sounds show up here once members add some.">
+                Add one from any audio file, here or with <code>{guild().prefix}sound add</code>.
+              </Show>
+            </EmptyDescription>
+          </EmptyHeader>
+          <Show when={props.board.canAdd}>
+            <EmptyContent>
+              <Button onClick={() => openDialog({ kind: "add" })}>
+                <PlusIcon />
+                Add the first sound
+              </Button>
+            </EmptyContent>
+          </Show>
+        </Empty>
       }
     >
       <div class="flex flex-col gap-5">
-        <VoiceStatus board={props.board} voice={props.voice} />
         <div class="flex flex-wrap items-center gap-3">
           <Show when={props.board.sounds.length > SEARCH_FROM}>
             <InputGroup class="h-9 min-w-0 flex-1 basis-56 sm:max-w-sm">
@@ -369,7 +312,7 @@ function Board(props: {
                   <MagnifyingGlassIcon />
                 </EmptyMedia>
                 <EmptyTitle>No sound called "{query().trim()}"</EmptyTitle>
-                <EmptyDescription>Sound names are lowercase, like airhorn or sad-trombone.</EmptyDescription>
+                <EmptyDescription>Try part of its name.</EmptyDescription>
               </EmptyHeader>
             </Empty>
           }
@@ -391,13 +334,17 @@ function Pads(props: {
   const playSound = useAtomSet(Api.mutation("playSound"), { mode: "promiseExit" });
   const listenTo = useListen();
   const [starting, setStarting] = createSignal<number | null>(null);
+  const [joining, setJoining] = createSignal<number | null>(null);
 
   const onPlay = async (sound: SoundInfo) => {
     if (starting() !== null) return;
     setStarting(sound.id);
+    const timer = setTimeout(() => setJoining(sound.id), JOINING_AFTER_MS);
     const exit = await playSound({ payload: { guildId: guild().id, id: sound.id } });
+    clearTimeout(timer);
     props.onPlayed();
     setStarting(null);
+    setJoining(null);
     if (Exit.isFailure(exit)) return toast.error(failureMessage(exit.cause));
     // The bot answers once the sound has started.
     play({ soundId: sound.id, startedAt: Date.now(), durationMs: sound.durationMs });
@@ -428,7 +375,7 @@ function Pads(props: {
           <Pad
             sound={sound()}
             progress={progressOf(sound())}
-            starting={starting() === sound().id}
+            joining={joining() === sound().id}
             disabled={!props.board.canPlay}
             onPlay={() => onPlay(sound())}
             onListen={() => listenTo(sound())}
@@ -442,7 +389,7 @@ function Pads(props: {
 function Pad(props: {
   sound: SoundInfo;
   progress: Progress | null;
-  starting: boolean;
+  joining: boolean;
   disabled: boolean;
   onPlay: () => void;
   onListen: () => void;
@@ -454,8 +401,9 @@ function Pad(props: {
         type="button"
         onClick={() => (props.disabled ? props.onListen() : props.onPlay())}
         aria-label={`${props.disabled ? "Listen to" : "Play"} ${props.sound.name}, ${seconds()}`}
+        // It stays put when pressed: its menu sits over it and wouldn't move with it.
         class={[
-          "flex h-full w-full flex-col gap-2.5 rounded-xl border bg-card p-3 text-left outline-none transition-[background-color,border-color,translate] hover:bg-secondary focus-visible:ring-3 focus-visible:ring-ring/50 active:translate-y-px sm:px-4",
+          "flex h-full w-full flex-col gap-2.5 rounded-xl border bg-card p-3 text-left outline-none transition-[background-color,border-color] hover:bg-secondary focus-visible:ring-3 focus-visible:ring-ring/50 sm:px-4",
           { "border-primary/70": props.progress?.tone === "text-primary" },
         ]}
       >
@@ -466,7 +414,7 @@ function Pad(props: {
         </span>
         <Waveform peaks={props.sound.peaks} progress={props.progress} class="text-muted-foreground/55" />
         <span class="flex items-center justify-between gap-2 text-sm text-muted-foreground tabular-nums">
-          <Show when={props.starting} fallback={<span>{seconds()}</span>}>
+          <Show when={props.joining} fallback={<span>{seconds()}</span>}>
             <span class="flex items-center gap-1.5 text-foreground">
               <Spinner />
               Joining
@@ -715,11 +663,10 @@ function Off(props: { canManage: boolean }) {
   );
 }
 
-/** {@link Board} while it loads: the voice line, the sort, and a few pads. */
+/** {@link Board} while it loads: the sort and a few pads. */
 function BoardSkeleton() {
   return (
     <Placeholder label="Loading the soundboard" class="flex flex-col gap-5">
-      <TextSkeleton class="w-80 max-w-full" />
       <Skeleton class="h-9 w-40 rounded-lg" />
       <ul class={PADS}>
         <Repeat count={8}>

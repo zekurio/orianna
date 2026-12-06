@@ -6,7 +6,7 @@ import type { FluxerError } from "../fluxer.ts";
 import { CurrentGuild } from "../guild.ts";
 import { GuildAccess, type Permission } from "../permissions/rules.ts";
 import { Settings } from "../settings/settings.ts";
-import { SOUND_NAME } from "../web/rpc.ts";
+import { isSoundName, SOUND_NAME_RULE, soundKey } from "../web/rpc.ts";
 import { Audio } from "./audio.ts";
 import { type SoundSummary, Sounds } from "./sounds.ts";
 import { Voice } from "./voice.ts";
@@ -31,7 +31,7 @@ const MANAGE = "Changing the soundboard takes the soundboard.manage permission."
 const EDIT = "Only the member who added that sound, or members with soundboard.manage, may change it.";
 const NO_SUCH_SOUND = "There's no such sound.";
 
-/** The `!sound` subcommands, which a sound can't be called. */
+/** The `!sound` subcommands, which a sound's name can't start with, since `!sound stop it` stops. */
 const RESERVED = new Set(["list", "add", "rename", "emoji", "remove", "stop"]);
 
 /** The soundboard as it's set now; undefined while it's off. */
@@ -56,18 +56,14 @@ const allow = (
 /** The name as it's stored, or why it can't be used. */
 const checkName = (input: string): Effect.Effect<string, SoundProblem, Settings> =>
   Effect.gen(function* () {
-    const name = input.trim().toLowerCase();
-    if (!SOUND_NAME.test(name)) {
-      return yield* new SoundProblem({
-        field: "name",
-        message: "Use up to 32 lowercase letters, digits, - and _, starting with a letter or digit.",
-      });
-    }
-    if (RESERVED.has(name)) {
+    const name = soundKey(input);
+    if (!isSoundName(name)) return yield* new SoundProblem({ field: "name", message: SOUND_NAME_RULE });
+    const first = name.split(" ")[0]!;
+    if (RESERVED.has(first)) {
       const { prefix } = yield* Settings.current;
       return yield* new SoundProblem({
         field: "name",
-        message: `\`${name}\` is one of the ${prefix}sound commands; pick another name.`,
+        message: `\`${prefix}sound ${first}\` is a command, so a sound's name can't start with ${first}.`,
       });
     }
     return name;

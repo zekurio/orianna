@@ -27,6 +27,8 @@ let
       fileset = fs.unions [
         ../package.json
         ../bun.lock
+        # Fixes to dependencies, which `bun install` applies.
+        ../patches
         # Keeps bun-plugin-tailwind's `bun` peer, every platform's Bun, out.
         ../bunfig.toml
       ];
@@ -57,7 +59,7 @@ let
     impureEnvVars = lib.fetchers.proxyImpureEnvVars;
     outputHashMode = "recursive";
     outputHashAlgo = "sha256";
-    outputHash = "sha256-eEhNIInCbWzk7d7pgVfKYfSR1fKosDr/Py8l7NXX6b0=";
+    outputHash = "sha256-1PxAKpvl657KM9/VNFOvUuxkD2E5b+Sl9VYKHrCCAPM=";
   };
 in
 stdenvNoCC.mkDerivation {

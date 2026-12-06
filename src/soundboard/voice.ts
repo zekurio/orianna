@@ -12,7 +12,11 @@ import { tagLogs } from "../log.ts";
 // A sound plays in a fiber of its guild's, which waits out the sound and
 // then the idle time before leaving. The next sound replaces the fiber, so
 // it cuts off the last one and starts the wait over; stopping interrupts it
-// and leaves.
+// and leaves. fluxer.js gets muddled when a sound starts while the last one
+// is still starting, so a sound only starts once the fiber before it is gone,
+// and a fiber can't be interrupted while its sound starts. The patch in
+// patches/ fixes the rest: a sound winding down used to close the track of
+// the one that cut it off.
 
 /** A voice channel, by name. */
 export interface VoiceChannelInfo {
@@ -136,8 +140,10 @@ export class Voice extends Context.Service<
       ) =>
         Effect.gen(function* () {
           const file = yield* fs.makeTempFileScoped({ prefix: "orianna-sound-", suffix: ".webm" });
+          // Cut off, it stops before its file goes.
+          yield* Effect.addFinalizer(() => Effect.sync(() => connection.stop()));
           yield* fs.writeFile(file, sound.audio);
-          yield* Effect.tryPromise(() => connection.play(file));
+          yield* Effect.uninterruptible(Effect.tryPromise(() => connection.play(file)));
           // fluxer.js tells of a failure to play only with an `error` event.
           if (!connection.playing) {
             yield* Deferred.fail(started, COULD_NOT_PLAY);
@@ -177,6 +183,8 @@ export class Voice extends Context.Service<
         play: (guildId, channelId, sound, idleMinutes) =>
           lockOf(guildId).withPermits(1)(
             Effect.gen(function* () {
+              // Unlike replacing it, removing it waits until it's over.
+              yield* FiberMap.remove(sessions, guildId);
               const connection = yield* connect(guildId, channelId);
               const started = yield* Deferred.make<void, UserError>();
               yield* FiberMap.run(sessions, guildId, session(guildId, connection, sound, idleMinutes, started));
