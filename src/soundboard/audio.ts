@@ -12,8 +12,8 @@ import { PEAKS } from "../web/rpc.ts";
 const MAX_RUNNING = 1;
 /** Beyond this many waiting, the bot says it's busy instead of queueing more. */
 const MAX_WAITING = 4;
-/** Backstop for a file that would otherwise take minutes to read. */
-const TIMEOUT = Duration.seconds(60);
+/** Backstop for a file that would otherwise take too long to read. */
+const TIMEOUT = Duration.minutes(5);
 
 /** The output is decoded at 8 kHz for the waveform, so a ms is 8 samples. */
 const SAMPLES_PER_MS = 8;
@@ -21,14 +21,43 @@ const SAMPLES_PER_MS = 8;
 const SILENT = 100;
 
 /**
- * What makes every sound alike: the quiet it starts with removed, its
- * loudness evened out, and the sample rate the Opus track uses.
+ * Builds the ffmpeg audio filter chain from the member's edit options.
+ * When `maxSeconds > 0`, `atrim` cuts before fade-out so the fade lands at
+ * the actual end of the clip.
  */
-const FILTER = [
-  "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.05",
-  "loudnorm=I=-16:TP=-1.5:LRA=11",
-  "aresample=48000",
-].join(",");
+function buildFilter(trim: Trim, estimatedMs: number): string {
+  const filters: string[] = [];
+  if (trim.trimSilence !== false) {
+    filters.push("silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.05");
+  }
+  if (trim.normalize !== false) {
+    filters.push("loudnorm=I=-16:TP=-1.5:LRA=11");
+  }
+  const volume = trim.volume ?? 1;
+  if (Math.abs(volume - 1) > 1e-3) {
+    filters.push(`volume=${volume.toFixed(4)}`);
+  }
+  if (trim.maxSeconds > 0) {
+    filters.push(`atrim=0:${trim.maxSeconds}`, "asetpts=PTS-STARTPTS");
+  }
+  const fadeInMs = trim.fadeInMs ?? 0;
+  if (fadeInMs > 0) {
+    filters.push(`afade=t=in:st=0:d=${(fadeInMs / 1000).toFixed(3)}`);
+  }
+  const fadeOutMs = trim.fadeOutMs ?? 0;
+  if (fadeOutMs > 0) {
+    const fadeOutSec = (fadeOutMs / 1000).toFixed(3);
+    if (estimatedMs <= 120_000) {
+      // Reversing puts the end at t=0, exact even when leading silence was stripped.
+      filters.push("areverse", `afade=t=in:st=0:d=${fadeOutSec}`, "areverse");
+    } else if (Number.isFinite(estimatedMs)) {
+      const startSec = Math.max(0, (estimatedMs - fadeOutMs) / 1000).toFixed(3);
+      filters.push(`afade=t=out:st=${startSec}:d=${fadeOutSec}`);
+    }
+  }
+  filters.push("aresample=48000");
+  return filters.join(",");
+}
 
 const SETUP_TROUBLE = "The bot isn't set up to make sounds; an admin should check its logs.";
 const READ_TROUBLE =
@@ -36,14 +65,24 @@ const READ_TROUBLE =
 const SILENT_PART = "That part of the file is silent.";
 const NO_SOUND = "That file has no sound in it, or isn't an audio file.";
 
-/** The part of a file that becomes the sound. */
+/** The part of a file that becomes the sound, and how it is edited. */
 export interface Trim {
   /** Where it starts in the file, in ms. */
   readonly startMs: number;
   /** Where it ends in the file, in ms; null for the end of the file. */
   readonly endMs: number | null;
-  /** The longest the sound may be, from `startMs` on. */
+  /** The longest the sound may be, from `startMs` on. 0 for no limit. */
   readonly maxSeconds: number;
+  /** Linear volume multiplier (1 = unchanged). Defaults to 1. */
+  readonly volume?: number;
+  /** Fade-in length in ms. Defaults to 0. */
+  readonly fadeInMs?: number;
+  /** Fade-out length in ms. Defaults to 0. */
+  readonly fadeOutMs?: number;
+  /** Remove leading silence (default true). */
+  readonly trimSilence?: boolean;
+  /** Even out loudness with loudnorm (default true). */
+  readonly normalize?: boolean;
 }
 
 export interface PreparedSound {
@@ -172,10 +211,12 @@ const makeAudio = Effect.gen(function* () {
         yield* fs.writeFile(input, file).pipe(Effect.orDie);
 
         const inputDurationMs = yield* probe(input);
+        const requestedMs = (trim.endMs ?? inputDurationMs ?? Number.POSITIVE_INFINITY) - trim.startMs;
+        const maxMs = trim.maxSeconds > 0 ? trim.maxSeconds * 1000 : Number.POSITIVE_INFINITY;
+        const estimatedMs = Math.min(requestedMs, maxMs);
 
         // `-ss` and `-to` come before `-i` so ffmpeg seeks instead of decoding
-        // all the way there; `-t` comes after to cap what's left after the
-        // leading silence is removed.
+        // all the way there; `-t` comes after as a hard cap when `maxSeconds > 0`.
         const out = path.join(dir, "out.webm");
         const encoded = yield* run("ffmpeg", [
           "-hide_banner",
@@ -193,9 +234,8 @@ const makeAudio = Effect.gen(function* () {
           "-sn",
           "-dn",
           "-af",
-          FILTER,
-          "-t",
-          `${trim.maxSeconds}`,
+          buildFilter(trim, estimatedMs),
+          ...(trim.maxSeconds > 0 ? ["-t", `${trim.maxSeconds}`] : []),
           "-ac",
           "1",
           "-ar",
@@ -233,11 +273,56 @@ const makeAudio = Effect.gen(function* () {
         if (decoded.code !== 0) return yield* unreadable(decoded.stderr, decoded.code);
 
         const durationMs = Math.round(samples.length / SAMPLES_PER_MS);
-        const requestedMs = (trim.endMs ?? inputDurationMs ?? Number.POSITIVE_INFINITY) - trim.startMs;
-        const maxMs = trim.maxSeconds * 1000;
-        const cut = requestedMs > maxMs && durationMs >= maxMs - 100;
+        const cut = trim.maxSeconds > 0 && requestedMs > maxMs && durationMs >= maxMs - 100;
 
         return { audio, durationMs, peaks: peaksOf(samples), cut };
+      }).pipe(
+        Effect.scoped,
+        Effect.catchTag("FfmpegError", explain),
+      ),
+    );
+  });
+
+  /**
+   * Transcodes any audio or video file ffmpeg reads to a compact mono MP3 so
+   * browsers that can't decode the original container can still preview and
+   * edit it on the waveform.
+   */
+  const preview = Effect.fn("Audio.preview")(function* (file: Uint8Array): Effect.fn.Return<Uint8Array, UserError> {
+    return yield* withSlot(
+      Effect.gen(function* () {
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "orianna-preview-" }).pipe(Effect.orDie);
+        const input = path.join(dir, "input");
+        yield* fs.writeFile(input, file).pipe(Effect.orDie);
+        yield* probe(input);
+
+        const out = path.join(dir, "preview.mp3");
+        const encoded = yield* run("ffmpeg", [
+          "-hide_banner",
+          "-nostdin",
+          "-v",
+          "error",
+          "-i",
+          input,
+          "-map",
+          "0:a:0",
+          "-vn",
+          "-sn",
+          "-dn",
+          "-ac",
+          "1",
+          "-ar",
+          "24000",
+          "-c:a",
+          "libmp3lame",
+          "-b:a",
+          "64k",
+          "-f",
+          "mp3",
+          out,
+        ]);
+        if (encoded.code !== 0) return yield* unreadable(encoded.stderr, encoded.code);
+        return yield* fs.readFile(out).pipe(Effect.orDie);
       }).pipe(
         Effect.scoped,
         Effect.catchTag("FfmpegError", explain),
@@ -273,7 +358,7 @@ const makeAudio = Effect.gen(function* () {
     );
   }
 
-  return { check, prepare };
+  return { check, prepare, preview };
 });
 
 /** Makes sounds with ffmpeg, one at a time. */
@@ -288,6 +373,8 @@ export class Audio extends Context.Service<
      * silent or empty, or the bot is busy with other sounds.
      */
     readonly prepare: (file: Uint8Array, trim: Trim) => Effect.Effect<PreparedSound, UserError>;
+    /** Transcodes `file` to a browser-playable mono MP3 for waveform preview. */
+    readonly preview: (file: Uint8Array) => Effect.Effect<Uint8Array, UserError>;
   }
 >()("orianna/Audio") {
   static readonly layer = Layer.effect(Audio, makeAudio);

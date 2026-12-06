@@ -22,7 +22,8 @@ const orDefault = <S extends Schema.Top>(value: S["Encoded"]) =>
 /** Shared by the `emoji` and `sticker` sections. */
 const ProposalConfigSchema = Schema.Struct({
   votingHours: Schema.Number.check(Schema.isGreaterThan(0)).pipe(orDefault(48)),
-  maxOpenPerUser: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)).pipe(orDefault(3)),
+  /** How many proposals a member may have open at once. 0 for no limit. */
+  maxOpenPerUser: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)).pipe(orDefault(3)),
   /**
    * Should match the instance's `emoji_max_size` / `sticker_max_size`
    * (512 KiB for both by default). Larger images are scaled down to fit.
@@ -39,11 +40,12 @@ const ProposalConfigSchema = Schema.Struct({
 });
 
 const PollsConfigSchema = Schema.Struct({
-  /** How long a poll runs when it's given no duration. Polls run 4 weeks at most. */
-  defaultHours: Schema.Number.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(672)).pipe(
-    orDefault(24),
-  ),
-  maxOpenPerUser: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)).pipe(orDefault(5)),
+  /** How long a poll runs when it's given no duration, in hours. */
+  defaultHours: Schema.Number.check(Schema.isGreaterThan(0)).pipe(orDefault(24)),
+  /** The longest a poll may run, in hours. 0 for no limit. */
+  maxHours: Schema.Number.check(Schema.isGreaterThanOrEqualTo(0)).pipe(orDefault(0)),
+  /** How many polls a member may have open at once. 0 for no limit. */
+  maxOpenPerUser: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)).pipe(orDefault(5)),
 });
 
 /** Rules are lists like `["+emoji.*", "-emoji.decide"]`; see `permissions` below. */
@@ -89,8 +91,8 @@ const RoleMenusSchema = Schema.Struct({
   menus: Schema.Array(RoleMenuSchema).pipe(orDefault([])),
 });
 
-/** Emoji for upvotes or downvotes, 20 at most in each list. */
-const KarmaEmojiSchema = Schema.Array(Schema.String).check(Schema.isMaxLength(20));
+/** Emoji for upvotes or downvotes. */
+const KarmaEmojiSchema = Schema.Array(Schema.String);
 
 const KarmaRuleSchema = Schema.Struct({
   /** `above` acts once karma rises past `value`, `below` once it drops under it. */
@@ -127,21 +129,19 @@ const KarmaSchema = Schema.Struct({
 
 const SoundboardSchema = Schema.Struct({
   /**
-   * The longest a sound may be, in seconds, 30 at most. A longer file is cut
-   * to its first `maxSeconds`, unless the web interface trims it first.
+   * The longest a sound may be, in seconds. 0 for no limit. A longer file is
+   * cut to its first `maxSeconds`, unless the web interface trims it first.
    */
-  maxSeconds: Schema.Number.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(30)).pipe(
-    orDefault(10),
-  ),
-  /** How many sounds the server keeps. */
-  maxSounds: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 500 })).pipe(orDefault(100)),
+  maxSeconds: Schema.Number.check(Schema.isGreaterThanOrEqualTo(0)).pipe(orDefault(10)),
+  /** How many sounds the server keeps. 0 for no limit. */
+  maxSounds: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)).pipe(orDefault(100)),
+  /** Largest audio file a member may upload, in bytes. 0 for no limit. */
+  maxFileBytes: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)).pipe(orDefault(0)),
   /**
    * How long the bot stays in a voice channel after its last sound, in
    * minutes, so the next one starts at once. 0 leaves as soon as it's done.
    */
-  idleMinutes: Schema.Number.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(60)).pipe(
-    orDefault(5),
-  ),
+  idleMinutes: Schema.Number.check(Schema.isGreaterThanOrEqualTo(0)).pipe(orDefault(5)),
 });
 
 /**
@@ -360,6 +360,7 @@ export function parseSettings(raw: unknown, guildId: string): Effect.Effect<BotS
     Effect.flatMap((settings) => {
       const problems = [
         ...checkPollsChannel(settings),
+        ...checkPolls(settings),
         ...checkPermissions(settings, guildId),
         ...checkRoleMenus(settings),
         ...checkKarma(settings),
@@ -390,6 +391,13 @@ function checkPollsChannel(settings: BotSettings): string[] {
   const names = sections.join(" and ");
   const paths = sections.map((key) => `/${key}`).join(" and ");
   return [`/pollsChannelId: ${names} proposals need a channel to vote in; set it, or remove ${paths}`];
+}
+
+/** What the schema can't express: when a guild caps poll duration, the default has to fit within it. */
+function checkPolls(settings: BotSettings): string[] {
+  const { polls } = settings;
+  if (!polls || polls.maxHours <= 0 || polls.defaultHours <= polls.maxHours) return [];
+  return [`/polls/defaultHours: can't be longer than maxHours (${polls.maxHours})`];
 }
 
 /** What the schema can't express: rule syntax, one rule per permission, and role IDs. */

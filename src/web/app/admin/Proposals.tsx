@@ -25,14 +25,14 @@ type Polls = NonNullable<Settings["polls"]>;
 
 /** The defaults the settings schema fills in, for a feature that's turned on. */
 const PROPOSAL_DEFAULTS: Proposal = { votingHours: 48, maxOpenPerUser: 3, maxImageBytes: 524288, threshold: 1 };
-const POLLS_DEFAULTS: Polls = { defaultHours: 24, maxOpenPerUser: 5 };
+const POLLS_DEFAULTS: Polls = { defaultHours: 24, maxHours: 0, maxOpenPerUser: 5 };
 
 /** Leaves the polls channel unset. */
 const NO_CHANNEL = "none";
 
 /** The fields shown for a proposal kind and for polls, so their problems aren't listed twice. */
 const PROPOSAL_FIELDS = ["votingHours", "maxOpenPerUser", "maxImageBytes", "threshold"];
-const POLLS_FIELDS = ["defaultHours", "maxOpenPerUser"];
+const POLLS_FIELDS = ["defaultHours", "maxHours", "maxOpenPerUser"];
 
 const unshown = (problems: Problems, path: string, fields: readonly string[]) =>
   problemsUnder(problems, path).filter((p) => !fields.some((key) => p.startsWith(`${path}/${key}: `)));
@@ -184,7 +184,7 @@ export function ProposalsSection(props: SectionProps) {
 function proposalProblems(p: Proposal): string[] {
   return [
     !(p.votingHours > 0) && "votingHours",
-    !(Number.isInteger(p.maxOpenPerUser) && p.maxOpenPerUser >= 1) && "maxOpenPerUser",
+    !(Number.isInteger(p.maxOpenPerUser) && p.maxOpenPerUser >= 0) && "maxOpenPerUser",
     !(Number.isInteger(p.maxImageBytes) && p.maxImageBytes >= 1024) && "maxImageBytes",
     !(p.threshold > 0 && p.threshold <= 1) && "threshold",
   ].filter((key): key is string => key !== false);
@@ -192,8 +192,9 @@ function proposalProblems(p: Proposal): string[] {
 
 function pollsProblems(p: Polls): string[] {
   return [
-    !(p.defaultHours > 0 && p.defaultHours <= 672) && "defaultHours",
-    !(Number.isInteger(p.maxOpenPerUser) && p.maxOpenPerUser >= 1) && "maxOpenPerUser",
+    !(p.defaultHours > 0 && (p.maxHours <= 0 || p.defaultHours <= p.maxHours)) && "defaultHours",
+    !(p.maxHours >= 0) && "maxHours",
+    !(Number.isInteger(p.maxOpenPerUser) && p.maxOpenPerUser >= 0) && "maxOpenPerUser",
   ].filter((key): key is string => key !== false);
 }
 
@@ -241,10 +242,11 @@ function ProposalGroup(props: {
             <NumberRow
               id={`${id}-open`}
               title="Open proposals per member"
+              description="0 for no limit."
               value={value().maxOpenPerUser}
-              min={1}
+              min={0}
               onChange={(maxOpenPerUser) => set({ maxOpenPerUser })}
-              problem={problem("maxOpenPerUser", "A whole number, 1 or more.")}
+              problem={problem("maxOpenPerUser", "A whole number, 0 or more.")}
             />
             <NumberRow
               id={`${id}-size`}
@@ -306,21 +308,36 @@ function PollsGroup(props: {
             <NumberRow
               id={`${id}-hours`}
               title="Default length"
-              description="For polls started without one. 672 at most."
+              description="For polls started without one."
               unit="hours"
               value={value().defaultHours}
               min={1}
-              max={672}
               onChange={(defaultHours) => set({ defaultHours })}
-              problem={problem("defaultHours", "More than 0 and at most 672 hours.")}
+              problem={problem(
+                "defaultHours",
+                value().maxHours > 0
+                  ? `More than 0 and at most ${value().maxHours} hours.`
+                  : "More than 0 hours.",
+              )}
+            />
+            <NumberRow
+              id={`${id}-max-hours`}
+              title="Longest poll"
+              description="0 for no limit."
+              unit="hours"
+              value={value().maxHours}
+              min={0}
+              onChange={(maxHours) => set({ maxHours })}
+              problem={problem("maxHours", "0 hours or more.")}
             />
             <NumberRow
               id={`${id}-open`}
               title="Open polls per member"
+              description="0 for no limit."
               value={value().maxOpenPerUser}
-              min={1}
+              min={0}
               onChange={(maxOpenPerUser) => set({ maxOpenPerUser })}
-              problem={problem("maxOpenPerUser", "A whole number, 1 or more.")}
+              problem={problem("maxOpenPerUser", "A whole number, 0 or more.")}
             />
           </>
         )}

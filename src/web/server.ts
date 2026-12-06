@@ -91,6 +91,8 @@ const listen = Effect.fnUntraced(function* (web: WebConfig) {
         hostname: web.host,
         port: web.port,
         development,
+        // Audio uploads go over /rpc as base64 in JSON; let guild settings decide size limits.
+        maxRequestBodySize: 1024 * 1024 * 1024,
         routes: {
           ...app.files,
           "/auth/login": { GET: later("login") },

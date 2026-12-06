@@ -82,13 +82,13 @@ const lookUpEmote = Effect.fnUntraced(
 );
 
 /** Downloads the emote's largest WebP, which keeps any animation, and its name. */
-export const fetchSevenTvEmote = Effect.fn("fetchSevenTvEmote")(function* (id: string, maxBytes: number) {
+export const fetchSevenTvEmote = Effect.fn("fetchSevenTvEmote")(function* (id: string, maxBytes?: number) {
   const emote = yield* lookUpEmote(id);
   // Fluxer refuses animated AVIF, and GIFs are many times the size of the WebP.
   const file = emote.host.files
-    .filter((f) => f.format === "WEBP" && f.size <= maxBytes)
+    .filter((f) => f.format === "WEBP" && (maxBytes === undefined || f.size <= maxBytes))
     .toSorted((a, b) => b.width - a.width)[0];
-  if (!file) return yield* refuse(`7TV has no WebP of \`${emote.name}\` small enough to download.`);
+  if (!file) return yield* refuse(`7TV has no WebP of \`${emote.name}\` to download.`);
 
   // `host.url` comes without a scheme, like `//cdn.7tv.app/emote/<id>`.
   const base = new URL(emote.host.url, "https://7tv.app");

@@ -21,6 +21,7 @@ import {
   disableSoundboard,
   editSound,
   playSound,
+  previewSound,
   removeSound,
   setSoundboard,
   stopSounds,
@@ -663,23 +664,42 @@ export const HandlersLive = WebRpcs.toLayer(
           }),
         ).pipe(answer("stopping the sounds")),
 
-      addSound: ({ name, emoji, file, startMs, endMs }) =>
+      previewSound: ({ file }) =>
         inSoundboard(
           Effect.gen(function* () {
             const { userId } = yield* member;
-            const { sound } = yield* addSound(userId, { name, emoji, file, startMs, endMs }).pipe(
+            return yield* previewSound(userId, file).pipe(
               Effect.catchTag("SoundProblem", (err) => Effect.fail(soundRejected(err))),
             );
+          }),
+        ).pipe(answer("previewing a sound")),
+
+      addSound: ({ name, emoji, file, startMs, endMs, volume, fadeInMs, fadeOutMs, trimSilence, normalize }) =>
+        inSoundboard(
+          Effect.gen(function* () {
+            const { userId } = yield* member;
+            const { sound } = yield* addSound(userId, {
+              name,
+              emoji,
+              file,
+              startMs,
+              endMs,
+              volume,
+              fadeInMs,
+              fadeOutMs,
+              trimSilence,
+              normalize,
+            }).pipe(Effect.catchTag("SoundProblem", (err) => Effect.fail(soundRejected(err))));
             // They may change what they just added.
             return soundInfo(sound, yield* addersOf([sound]), true);
           }),
         ).pipe(answer("adding a sound")),
 
-      editSound: ({ id, name, emoji }) =>
+      editSound: ({ id, name, emoji, audio: audioEdit }) =>
         inSoundboard(
           Effect.gen(function* () {
             const { userId } = yield* member;
-            const sound = yield* editSound(userId, id, { name, emoji }).pipe(
+            const sound = yield* editSound(userId, id, { name, emoji, audio: audioEdit }).pipe(
               Effect.catchTag("SoundProblem", (err) => Effect.fail(soundRejected(err))),
             );
             // It's theirs or they manage the soundboard, or they couldn't have changed it.

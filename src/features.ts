@@ -92,7 +92,7 @@ const startFeatures = Effect.fnUntraced(function* (
     commands.push(yield* proposalCommands(proposals, settings.pollsChannelId));
   }
   const community = settings.polls ? yield* makeCommunityPolls(settings.polls, guildId) : undefined;
-  if (community) commands.push(...pollCommands(community, settings.polls!.defaultHours));
+  if (community) commands.push(...pollCommands(community, settings.polls!.defaultHours, settings.polls!.maxHours));
   // Built while it's off too, so `!karma set` can turn it on.
   commands.push(yield* karmaCommands());
   // Built while it's off too, so `!sound` says it's off. It reads its

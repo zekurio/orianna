@@ -82,10 +82,10 @@ export const proposalCommands = Effect.fnUntraced(function* (
       const trusted = image.linked ? [media] : [media, image.url];
       const emote = sevenTvEmoteId(image.url);
       const source = emote
-        ? yield* fetchSevenTvEmote(emote, proposals.downloadLimit)
+        ? yield* fetchSevenTvEmote(emote)
         : {
             name: undefined,
-            image: yield* downloadImage(image.url, proposals.downloadLimit, trusted),
+            image: yield* downloadImage(image.url, undefined, trusted),
           };
 
       const name = options.name ?? (source.name !== undefined ? kind.fitName(source.name) : undefined);

@@ -8,7 +8,7 @@ import { emojiKey, type ParsedEmoji, parseEmoji, type ReactionEmoji, reactionKey
 import type { FluxerError } from "../fluxer.ts";
 import { ACCENT, type MessageBody } from "../messages/body.ts";
 import { GuildAccess } from "../permissions/rules.ts";
-import { HOUR, looksLikeDuration, MINUTE, parseDuration, plural, WEEK } from "./duration.ts";
+import { HOUR, looksLikeDuration, MINUTE, parseDuration, plural } from "./duration.ts";
 import { type Poll, type PollHandler, PollService, type Tally, timestamp } from "./service.ts";
 import type { PollTransport } from "./transport.ts";
 
@@ -20,7 +20,6 @@ const STOP = "🛑";
 
 const QUESTION_MAX = 250;
 const ANSWER_MAX = 80;
-const MAX_DURATION = 4 * WEEK;
 
 /** Votes for answers that don't bring their own emoji, hence at most ten answers. */
 const NUMBERS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"];
@@ -115,11 +114,11 @@ export const makeCommunityPolls = Effect.fnUntraced(function* (config: PollsConf
     channelId: string,
     text: string,
   ) {
-    const input = yield* parsePollInput(text);
+    const input = yield* parsePollInput(text, config.maxHours);
     yield* checkCustomEmoji(input.options);
 
     const mine = open().filter((p) => p.createdBy === userId);
-    if (mine.length >= config.maxOpenPerUser) {
+    if (config.maxOpenPerUser > 0 && mine.length >= config.maxOpenPerUser) {
       return yield* refuse(
         `You already have ${mine.length} open polls; end one with ${STOP} or wait for one to finish.`,
       );
@@ -236,7 +235,7 @@ export const makeCommunityPolls = Effect.fnUntraced(function* (config: PollsConf
  * answers, and each word outside quotes is a setting: a duration like `3h`
  * or `multi`. Without any quotes, the whole text is a yes/no question.
  */
-export const parsePollInput = Effect.fnUntraced(function* (text: string) {
+export const parsePollInput = Effect.fnUntraced(function* (text: string, maxHours = 0) {
   const parts = text.split(QUOTE);
   if (parts.length === 1) {
     const question = yield* checkQuestion(clean(text));
@@ -262,7 +261,7 @@ export const parsePollInput = Effect.fnUntraced(function* (text: string) {
       multi = true;
     } else if (looksLikeDuration(word)) {
       if (duration !== undefined) return yield* refuse("Give the poll only one duration.");
-      duration = yield* checkDuration(word);
+      duration = yield* checkDuration(word, maxHours);
     } else {
       return yield* refuse(
         `I don't know what \`${word}\` means there. Put the question and each answer in quotes, ` +
@@ -289,7 +288,7 @@ function checkQuestion(question: string): Effect.Effect<string, UserError> {
   return Effect.succeed(question);
 }
 
-function checkDuration(word: string): Effect.Effect<number, UserError> {
+function checkDuration(word: string, maxHours: number): Effect.Effect<number, UserError> {
   const ms = parseDuration(word);
   if (ms === undefined) {
     return refuse(
@@ -297,7 +296,9 @@ function checkDuration(word: string): Effect.Effect<number, UserError> {
     );
   }
   if (ms < MINUTE) return refuse("A poll has to run for at least a minute.");
-  if (ms > MAX_DURATION) return refuse("A poll can run for 4 weeks at most.");
+  if (maxHours > 0 && ms > maxHours * HOUR) {
+    return refuse(`A poll can run for ${plural(maxHours, "hour")} at most in this server.`);
+  }
   return Effect.succeed(ms);
 }
 

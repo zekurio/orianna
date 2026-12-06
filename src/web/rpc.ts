@@ -214,9 +214,6 @@ export const PEAKS = 48;
 /** What members type to play a sound: lowercase letters, digits, `-` and `_`. */
 export const SOUND_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
-/** How large a file may be to become a sound, before it's cut and compressed. */
-export const MAX_SOUND_FILE_BYTES = 8 * 1024 * 1024;
-
 /** A sound on the soundboard. */
 export const SoundInfo = Schema.Struct({
   id: Schema.Number,
@@ -237,18 +234,16 @@ export type SoundInfo = typeof SoundInfo.Type;
 
 /** The `soundboard` section of the settings, as members with `soundboard.manage` set it. */
 export const SoundboardInput = Schema.Struct({
-  maxSeconds: Schema.Number.check(
-    Schema.isGreaterThanOrEqualTo(1, { message: "1 second or more." }),
-    Schema.isLessThanOrEqualTo(30, { message: "30 seconds at most." }),
-  ),
+  maxSeconds: Schema.Number.check(Schema.isGreaterThanOrEqualTo(0, { message: "0 seconds or more." })),
   maxSounds: Schema.Number.check(
-    Schema.isInt({ message: "A whole number from 1 to 500." }),
-    Schema.isBetween({ minimum: 1, maximum: 500 }, { message: "A whole number from 1 to 500." }),
+    Schema.isInt({ message: "A whole number, 0 or more." }),
+    Schema.isGreaterThanOrEqualTo(0, { message: "A whole number, 0 or more." }),
   ),
-  idleMinutes: Schema.Number.check(
-    Schema.isGreaterThanOrEqualTo(0, { message: "0 minutes or more." }),
-    Schema.isLessThanOrEqualTo(60, { message: "60 minutes at most." }),
+  maxFileBytes: Schema.Number.check(
+    Schema.isInt({ message: "A whole number, 0 or more." }),
+    Schema.isGreaterThanOrEqualTo(0, { message: "A whole number, 0 or more." }),
   ),
+  idleMinutes: Schema.Number.check(Schema.isGreaterThanOrEqualTo(0, { message: "0 minutes or more." })),
 });
 export type SoundboardInput = typeof SoundboardInput.Type;
 
@@ -292,18 +287,41 @@ export class SoundRejected extends Schema.TaggedError<SoundRejected>()("SoundRej
   message: Schema.String,
 }) {}
 
+/** How a sound's audio is cut and adjusted. */
+export const SoundAudioEdit = Schema.Struct({
+  /** Where the sound starts in the file, in ms. */
+  startMs: Schema.Number.check(Schema.isGreaterThanOrEqualTo(0)),
+  /** Where it ends; null for the end of the file. Cut to `maxSeconds` when set. */
+  endMs: Schema.NullOr(Schema.Number.check(Schema.isGreaterThan(0))),
+  /** Linear volume multiplier (1 = unchanged). */
+  volume: Schema.Number.check(Schema.isGreaterThan(0)),
+  /** Fade-in length in ms. */
+  fadeInMs: Schema.Number.check(Schema.isGreaterThanOrEqualTo(0)),
+  /** Fade-out length in ms. */
+  fadeOutMs: Schema.Number.check(Schema.isGreaterThanOrEqualTo(0)),
+  /** Strip leading silence. */
+  trimSilence: Schema.Boolean,
+  /** Even out loudness with loudnorm. */
+  normalize: Schema.Boolean,
+});
+export type SoundAudioEdit = typeof SoundAudioEdit.Type;
+
 /** A new sound, from a file the member picked and the part of it they kept. */
 const NewSound = Schema.Struct({
   guildId: GuildId,
   name: Schema.String,
   /** A Unicode emoji or `<:name:id>`; null for none. */
   emoji: Schema.NullOr(Schema.String),
-  /** Any audio file ffmpeg reads, {@link MAX_SOUND_FILE_BYTES} at most. */
+  /** Any audio or video file ffmpeg reads. */
   file: Schema.Uint8Array,
-  /** Where the sound starts in the file, in ms. */
-  startMs: Schema.Number.check(Schema.isGreaterThanOrEqualTo(0)),
-  /** Where it ends; null for the end of the file. Either way it's cut to `maxSeconds`. */
-  endMs: Schema.NullOr(Schema.Number.check(Schema.isGreaterThan(0))),
+  ...SoundAudioEdit.fields,
+});
+
+/** Optional audio change when editing an existing sound. */
+const EditSoundAudio = Schema.Struct({
+  ...SoundAudioEdit.fields,
+  /** Replacement file; null to re-edit the sound's stored audio. */
+  file: Schema.NullOr(Schema.Uint8Array),
 });
 
 /** A command option, as `!help` shows it. */
@@ -416,15 +434,27 @@ export const WebRpcs = RpcGroup.make(
   Rpc.make("playSound", { payload: { guildId: GuildId, id: Schema.Number }, error: Refused }),
   /** Stops what the bot is playing and leaves the voice channel. */
   Rpc.make("stopSounds", { payload: { guildId: GuildId }, error: Refused }),
+  /** Transcodes a file to a compact MP3 when the browser can't decode it for preview. */
+  Rpc.make("previewSound", {
+    payload: { guildId: GuildId, file: Schema.Uint8Array },
+    success: Schema.Uint8Array,
+    error: Schema.Union([Refused, SoundRejected]),
+  }),
   /** Adds a sound, for members with `soundboard.add`. */
   Rpc.make("addSound", {
     payload: NewSound.fields,
     success: SoundInfo,
     error: Schema.Union([Refused, SoundRejected]),
   }),
-  /** Renames a sound or changes its emoji. */
+  /** Renames a sound, changes its emoji, or edits/replaces its audio. */
   Rpc.make("editSound", {
-    payload: { guildId: GuildId, id: Schema.Number, name: Schema.String, emoji: Schema.NullOr(Schema.String) },
+    payload: {
+      guildId: GuildId,
+      id: Schema.Number,
+      name: Schema.String,
+      emoji: Schema.NullOr(Schema.String),
+      audio: Schema.optionalKey(EditSoundAudio),
+    },
     success: SoundInfo,
     error: Schema.Union([Refused, SoundRejected]),
   }),
