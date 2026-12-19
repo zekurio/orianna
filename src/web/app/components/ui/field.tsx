@@ -26,6 +26,9 @@ function FieldGroup(props: ComponentProps<"div"> & { class?: string }) {
   return <div data-slot="field-group" class={cn("flex w-full flex-col gap-5", props.class)} {...rest} />;
 }
 
+// A field's children fill its width, except popups: a popover or select's
+// content renders in place, so it can be a child here, and stretching it
+// would spread it across the page.
 function Field(props: ComponentProps<"div"> & { class?: string }) {
   const rest = omit(props, "class");
   return (
@@ -33,7 +36,7 @@ function Field(props: ComponentProps<"div"> & { class?: string }) {
       role="group"
       data-slot="field"
       class={cn(
-        "flex w-full flex-col gap-2 *:w-full data-[invalid=true]:text-destructive [&>.sr-only]:w-auto",
+        "flex w-full flex-col gap-2 *:not-[[popover]]:w-full data-[invalid=true]:text-destructive [&>.sr-only]:w-auto",
         props.class,
       )}
       {...rest}
