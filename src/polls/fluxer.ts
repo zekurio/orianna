@@ -1,20 +1,25 @@
-import { type Client, Events } from "@fluxerjs/core";
+import { Events } from "@fluxerjs/core";
 import { Effect, Layer } from "effect";
-import { Fluxer, listen, reactionUsers, request } from "../fluxer.ts";
+import {
+  clearMessageReaction,
+  editMessage,
+  Fluxer,
+  listen,
+  reactionUsers,
+  reactToMessage,
+  removeMessageReaction,
+  request,
+} from "../fluxer.ts";
 import { CurrentGuild } from "../guild.ts";
-import { editOptions, EVERYONE_MENTIONS, NO_MENTIONS, sendOptions } from "../messages/fluxer.ts";
+import { EVERYONE_MENTIONS, NO_MENTIONS, sendOptions } from "../messages/fluxer.ts";
 import { CommunityPollChat, type CommunityPolls } from "./community.ts";
 import { PollTransport } from "./transport.ts";
-
-const pollMessage = (client: Client, channelId: string, messageId: string) =>
-  request("fetching a poll message", () => client.channels.fetchMessage(channelId, messageId));
 
 /** Polls through fluxer.js, for every guild. */
 export const FluxerPollTransport = Layer.effect(
   PollTransport,
   Effect.gen(function* () {
     const { client } = yield* Fluxer;
-    const message = (channelId: string, messageId: string) => pollMessage(client, channelId, messageId);
     return {
       post: (channelId, body, options = {}) =>
         request("posting a poll", () =>
@@ -24,24 +29,14 @@ export const FluxerPollTransport = Layer.effect(
           }),
         ).pipe(Effect.map((m) => m.id)),
 
-      edit: (channelId, messageId, body) =>
-        message(channelId, messageId).pipe(
-          Effect.flatMap((m) => request("editing a poll", () => m.edit(editOptions(body, NO_MENTIONS)))),
-          Effect.asVoid,
-        ),
+      edit: (channelId, messageId, body) => editMessage(client, channelId, messageId, body, "editing a poll"),
 
-      react: (channelId, messageId, emoji) =>
-        message(channelId, messageId).pipe(
-          Effect.flatMap((m) => request("adding a reaction", () => m.react(emoji))),
-        ),
+      react: (channelId, messageId, emoji) => reactToMessage(client, channelId, messageId, emoji),
 
       removeReaction: (channelId, messageId, emoji, userId) =>
-        message(channelId, messageId).pipe(
-          Effect.flatMap((m) => request("removing a reaction", () => m.removeReaction(emoji, userId))),
-        ),
+        removeMessageReaction(client, channelId, messageId, emoji, userId),
 
-      reactionUsers: (channelId, messageId, emoji) =>
-        message(channelId, messageId).pipe(Effect.flatMap((m) => reactionUsers(m, emoji))),
+      reactionUsers: (channelId, messageId, emoji) => reactionUsers(client, channelId, messageId, emoji),
     };
   }),
 );
@@ -53,7 +48,6 @@ export const FluxerCommunityPollChat = Layer.effect(
     const { client } = yield* Fluxer;
     const { id: guildId } = yield* CurrentGuild;
     const transport = yield* PollTransport;
-    const message = (channelId: string, messageId: string) => pollMessage(client, channelId, messageId);
     return {
       react: transport.react,
       removeReaction: transport.removeReaction,
@@ -69,9 +63,7 @@ export const FluxerCommunityPollChat = Layer.effect(
         ).pipe(Effect.asVoid),
 
       clearReaction: (channelId, messageId, emoji) =>
-        message(channelId, messageId).pipe(
-          Effect.flatMap((m) => request("clearing a reaction", () => m.removeReactionEmoji(emoji))),
-        ),
+        clearMessageReaction(client, channelId, messageId, emoji),
 
       emojiIds: Effect.gen(function* () {
         const guild = yield* request("fetching the guild", () => client.guilds.resolve(guildId));
@@ -92,10 +84,16 @@ export const FluxerCommunityPollChat = Layer.effect(
 export const attachPollMessageDeletes = Effect.fnUntraced(function* (community: CommunityPolls) {
   const { id: guildId } = yield* CurrentGuild;
   const failed = "poll message delete handling";
-  yield* listen(Events.MessageDelete, failed, (message) =>
-    message.guildId === guildId ? community.messageDeleted(message.id) : Effect.void,
+  yield* listen(
+    Events.MessageDelete,
+    failed,
+    (message) => community.messageDeleted(message.id),
+    (message) => message.guildId === guildId,
   );
-  yield* listen(Events.MessageDeleteBulk, failed, (p) =>
-    p.guildId === guildId ? Effect.forEach(p.ids, (id) => community.messageDeleted(id), { discard: true }) : Effect.void,
+  yield* listen(
+    Events.MessageDeleteBulk,
+    failed,
+    (p) => Effect.forEach(p.ids, (id) => community.messageDeleted(id), { discard: true }),
+    (p) => p.guildId === guildId,
   );
 });

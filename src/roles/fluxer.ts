@@ -1,8 +1,19 @@
-import { Events, type Message, PermissionFlags, Routes } from "@fluxerjs/core";
+import { Events, PermissionFlags, Routes } from "@fluxerjs/core";
 import { Effect, Layer } from "effect";
-import { Fluxer, listen, orNotFound, reactionUsers, request } from "../fluxer.ts";
+import type { ReactionEmoji } from "../emoji.ts";
+import {
+  clearMessageReaction,
+  editMessage,
+  Fluxer,
+  listen,
+  orNotFound,
+  reactionUsers,
+  reactToMessage,
+  removeMessageReaction,
+  request,
+} from "../fluxer.ts";
 import { CurrentGuild } from "../guild.ts";
-import { editOptions, NO_MENTIONS, sendOptions } from "../messages/fluxer.ts";
+import { NO_MENTIONS, sendOptions } from "../messages/fluxer.ts";
 import { attachReactions } from "../reactions.ts";
 import { type MenuReaction, RoleGuild, type RoleMenus } from "./menus.ts";
 
@@ -34,27 +45,21 @@ export const FluxerRoleGuild = Layer.effect(
   Effect.gen(function* () {
     const { client } = yield* Fluxer;
     const { id: guildId } = yield* CurrentGuild;
-    /** Menu messages, kept so reacting doesn't fetch the message every time. */
-    const messages = new Map<string, Message>();
     const guild = request("fetching the guild", () => client.guilds.resolve(guildId));
-
-    const fetchMessage = (channelId: string, messageId: string) =>
-      request("fetching a menu message", () => client.channels.fetchMessage(channelId, messageId)).pipe(
-        Effect.tap((message) => Effect.sync(() => messages.set(messageId, message))),
-      );
-    const message = (channelId: string, messageId: string) =>
-      Effect.suspend(() => {
-        const cached = messages.get(messageId);
-        return cached ? Effect.succeed(cached) : fetchMessage(channelId, messageId);
-      });
     const auditLog = (reason: string) => ({ headers: { "X-Audit-Log-Reason": reason } });
 
     return {
       vetRoles: (roleIds) =>
         Effect.gen(function* () {
           const g = yield* guild;
-          const roles = new Map((yield* request("fetching roles", () => g.fetchRoles())).map((r) => [r.id, r]));
-          const me = yield* request("fetching the bot member", () => g.members.fetchMe());
+          const [roleList, me] = yield* Effect.all(
+            [
+              request("fetching roles", () => g.fetchRoles()),
+              request("fetching the bot member", () => g.members.fetchMe()),
+            ],
+            { concurrency: "unbounded" },
+          );
+          const roles = new Map(roleList.map((r) => [r.id, r]));
           const owner = g.ownerId === me.id;
           const top = Math.max(0, ...me.roles.roleIds.map((id) => roles.get(id)?.position ?? 0));
 
@@ -96,50 +101,38 @@ export const FluxerRoleGuild = Layer.effect(
 
       post: (channelId, body) =>
         request("posting a menu", () => client.channels.send(channelId, sendOptions(body, NO_MENTIONS))).pipe(
-          Effect.map((message) => {
-            messages.set(message.id, message);
-            return message.id;
-          }),
+          Effect.map((message) => message.id),
         ),
 
-      edit: (channelId, messageId, body) =>
-        message(channelId, messageId).pipe(
-          Effect.flatMap((m) => request("editing a menu", () => m.edit(editOptions(body, NO_MENTIONS)))),
-          Effect.asVoid,
-        ),
+      edit: (channelId, messageId, body) => editMessage(client, channelId, messageId, body, "editing a menu"),
 
       delete: (channelId, messageId) =>
-        Effect.sync(() => messages.delete(messageId)).pipe(
-          Effect.andThen(
-            request("deleting a menu", () => client.rest.delete(Routes.channelMessage(channelId, messageId))),
-          ),
+        request("deleting a menu", () => client.rest.delete(Routes.channelMessage(channelId, messageId))).pipe(
           Effect.asVoid,
           orNotFound(() => undefined),
         ),
 
       reactions: (channelId, messageId) =>
-        fetchMessage(channelId, messageId).pipe(
-          Effect.map((m): MenuReaction[] | null => [...m.reactions].map((r) => ({ emoji: r.emoji, me: r.me }))),
+        request("fetching a menu message", () =>
+          client.rest.get<{ reactions?: readonly { emoji: ReactionEmoji; me?: boolean }[] }>(
+            Routes.channelMessage(channelId, messageId),
+          ),
+        ).pipe(
+          Effect.map((m): MenuReaction[] | null =>
+            (m.reactions ?? []).map((r) => ({ emoji: r.emoji, me: Boolean(r.me) })),
+          ),
           orNotFound(() => null),
         ),
 
-      react: (channelId, messageId, emoji) =>
-        message(channelId, messageId).pipe(
-          Effect.flatMap((m) => request("adding a reaction", () => m.react(emoji))),
-        ),
+      react: (channelId, messageId, emoji) => reactToMessage(client, channelId, messageId, emoji),
 
       removeReaction: (channelId, messageId, emoji, userId) =>
-        message(channelId, messageId).pipe(
-          Effect.flatMap((m) => request("removing a reaction", () => m.removeReaction(emoji, userId))),
-        ),
+        removeMessageReaction(client, channelId, messageId, emoji, userId),
 
       clearReaction: (channelId, messageId, emoji) =>
-        message(channelId, messageId).pipe(
-          Effect.flatMap((m) => request("clearing a reaction", () => m.removeReactionEmoji(emoji))),
-        ),
+        clearMessageReaction(client, channelId, messageId, emoji),
 
-      reactionUsers: (channelId, messageId, emoji) =>
-        message(channelId, messageId).pipe(Effect.flatMap((m) => reactionUsers(m, emoji))),
+      reactionUsers: (channelId, messageId, emoji) => reactionUsers(client, channelId, messageId, emoji),
     };
   }),
 );
@@ -148,13 +141,22 @@ export const FluxerRoleGuild = Layer.effect(
 export const attachRoleMenuEvents = Effect.fnUntraced(function* (menus: RoleMenus) {
   const { id: guildId } = yield* CurrentGuild;
   yield* attachReactions(menus, "role menu", guildId);
-  yield* listen(Events.MessageDelete, "role menu message delete", (message) =>
-    message.guildId === guildId ? menus.messageDeleted(message.id) : Effect.void,
+  yield* listen(
+    Events.MessageDelete,
+    "role menu message delete",
+    (message) => menus.messageDeleted(message.id),
+    (message) => message.guildId === guildId,
   );
-  yield* listen(Events.MessageDeleteBulk, "role menu message delete", (p) =>
-    p.guildId === guildId ? Effect.forEach(p.ids, (id) => menus.messageDeleted(id), { discard: true }) : Effect.void,
+  yield* listen(
+    Events.MessageDeleteBulk,
+    "role menu message delete",
+    (p) => Effect.forEach(p.ids, (id) => menus.messageDeleted(id), { discard: true }),
+    (p) => p.guildId === guildId,
   );
-  yield* listen(Events.GuildMemberRemove, "role menu member leave", (member) =>
-    member.guild.id === guildId ? menus.memberLeft(member.id) : Effect.void,
+  yield* listen(
+    Events.GuildMemberRemove,
+    "role menu member leave",
+    (member) => menus.memberLeft(member.id),
+    (member) => member.guild.id === guildId,
   );
 });

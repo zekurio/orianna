@@ -55,41 +55,77 @@ export const FluxerGuildAccess = Layer.effect(
   }),
 );
 
+interface OverwriteMask {
+  readonly allow: bigint;
+  readonly deny: bigint;
+}
+
 /**
- * Whether a member can see a channel. `member.permissionsIn` from fluxer.js
- * skips the @everyone overwrite (it only applies overwrites for roles the member
- * holds, and @everyone is never in that list), so a channel hidden from
- * @everyone looks visible to members without roles. This applies overwrites in
- * the usual order: @everyone, then the member's roles combined, then the member.
+ * Returns a predicate checking whether a member can see `channel`, precomputing
+ * overwrite bitmasks once instead of parsing them for every member.
+ *
+ * `member.permissionsIn` from fluxer.js skips the @everyone overwrite (it only
+ * applies overwrites for roles the member holds, and @everyone is never in that
+ * list), so a channel hidden from @everyone looks visible to members without
+ * roles. This applies overwrites in the usual order: @everyone, then the
+ * member's roles combined, then the member.
  */
-export function canView(member: GuildMember, channel: GuildChannel): boolean {
-  const guild = member.guild;
-  if (guild.ownerId === member.id) return true;
-
-  const roleIds = member.roles.roleIds.filter((id) => id !== guild.id);
-  let perms = guild.roles.get(guild.id)?.permissions.bitfield ?? 0n;
-  for (const id of roleIds) perms |= guild.roles.get(id)?.permissions.bitfield ?? 0n;
-  if (perms & PermissionFlags.Administrator) return true;
-
-  const overwrites = channel.permissionOverwrites.toJSON();
-  const apply = (allow: bigint, deny: bigint) => {
-    perms = (perms & ~deny) | allow;
-  };
-
-  const everyone = overwrites.find((o) => o.type === OverwriteType.Role && o.id === guild.id);
-  if (everyone) apply(BigInt(everyone.allow || "0"), BigInt(everyone.deny || "0"));
-
-  let allow = 0n;
-  let deny = 0n;
-  for (const o of overwrites) {
-    if (o.type !== OverwriteType.Role || !roleIds.includes(o.id)) continue;
-    allow |= BigInt(o.allow || "0");
-    deny |= BigInt(o.deny || "0");
+export function channelViewer(channel: GuildChannel): (member: GuildMember) => boolean {
+  const roleOverwrites = new Map<string, OverwriteMask>();
+  const memberOverwrites = new Map<string, OverwriteMask>();
+  for (const o of channel.permissionOverwrites.toJSON()) {
+    const mask: OverwriteMask = {
+      allow: BigInt(o.allow || "0"),
+      deny: BigInt(o.deny || "0"),
+    };
+    if (o.type === OverwriteType.Role) {
+      const prev = roleOverwrites.get(o.id);
+      if (prev) {
+        roleOverwrites.set(o.id, { allow: prev.allow | mask.allow, deny: prev.deny | mask.deny });
+      } else {
+        roleOverwrites.set(o.id, mask);
+      }
+    } else if (o.type === OverwriteType.Member) {
+      if (!memberOverwrites.has(o.id)) memberOverwrites.set(o.id, mask);
+    }
   }
-  apply(allow, deny);
 
-  const own = overwrites.find((o) => o.type === OverwriteType.Member && o.id === member.id);
-  if (own) apply(BigInt(own.allow || "0"), BigInt(own.deny || "0"));
+  return (member) => {
+    const guild = member.guild;
+    if (guild.ownerId === member.id) return true;
 
-  return (perms & PermissionFlags.ViewChannel) !== 0n;
+    let perms = guild.roles.get(guild.id)?.permissions.bitfield ?? 0n;
+    const roleIds = member.roles.roleIds;
+    for (const id of roleIds) {
+      if (id === guild.id) continue;
+      perms |= guild.roles.get(id)?.permissions.bitfield ?? 0n;
+    }
+    if (perms & PermissionFlags.Administrator) return true;
+
+    const everyone = roleOverwrites.get(guild.id);
+    if (everyone) perms = (perms & ~everyone.deny) | everyone.allow;
+
+    if (roleOverwrites.size > 0) {
+      let allow = 0n;
+      let deny = 0n;
+      for (const id of roleIds) {
+        if (id === guild.id) continue;
+        const o = roleOverwrites.get(id);
+        if (!o) continue;
+        allow |= o.allow;
+        deny |= o.deny;
+      }
+      perms = (perms & ~deny) | allow;
+    }
+
+    const own = memberOverwrites.get(member.id);
+    if (own) perms = (perms & ~own.deny) | own.allow;
+
+    return (perms & PermissionFlags.ViewChannel) !== 0n;
+  };
+}
+
+/** Whether a member can see a channel. */
+export function canView(member: GuildMember, channel: GuildChannel): boolean {
+  return channelViewer(channel)(member);
 }

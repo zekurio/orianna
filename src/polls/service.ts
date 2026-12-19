@@ -91,49 +91,70 @@ const makePollService = Effect.gen(function* () {
   const wake = yield* Queue.sliding<void>(1);
   let started = false;
 
-  const getStmt = db.select().from(polls).where(eq(polls.id, sql.placeholder("id"))).prepare();
-  const bySlugStmt = db.select().from(polls).where(eq(polls.slug, sql.placeholder("slug"))).prepare();
-  const byMessageStmt = db
-    .select()
-    .from(polls)
-    .where(eq(polls.messageId, sql.placeholder("messageId")))
-    .prepare();
-  const openPollsStmt = db.select().from(polls).where(eq(polls.status, "open")).prepare();
-  const closedPollsStmt = db.select().from(polls).where(eq(polls.status, "closed")).prepare();
-  const duePollsStmt = db
-    .select({ id: polls.id, guildId: polls.guildId, kind: polls.kind })
-    .from(polls)
-    .where(and(eq(polls.status, "open"), lte(polls.closesAt, sql.placeholder("now"))))
-    .prepare();
-  const tallyCountsStmt = db
-    .select({ optionKey: votes.optionKey, n: count() })
-    .from(votes)
-    .where(eq(votes.pollId, sql.placeholder("pollId")))
-    .groupBy(votes.optionKey)
-    .prepare();
-  const tallyVotersStmt = db
-    .select({ voters: countDistinct(votes.userId) })
-    .from(votes)
-    .where(eq(votes.pollId, sql.placeholder("pollId")))
-    .prepare();
-  const votesByPollStmt = db.select().from(votes).where(eq(votes.pollId, sql.placeholder("pollId"))).prepare();
-  const closePollStmt = db
-    .update(polls)
-    .set({ status: "closed" })
-    .where(and(eq(polls.id, sql.placeholder("id")), eq(polls.status, "open")))
-    .returning()
-    .prepare();
-  const cancelPollStmt = db
-    .update(polls)
-    .set({ status: "cancelled" })
-    .where(and(eq(polls.id, sql.placeholder("id")), eq(polls.status, "open")))
-    .returning()
-    .prepare();
-  const resolvePollStmt = db
-    .update(polls)
-    .set({ status: "resolved" })
-    .where(eq(polls.id, sql.placeholder("id")))
-    .prepare();
+  const lazy = <T>(build: () => T) => {
+    let stmt: T | undefined;
+    return () => (stmt ??= build());
+  };
+
+  const getStmt = lazy(() => db.select().from(polls).where(eq(polls.id, sql.placeholder("id"))).prepare());
+  const bySlugStmt = lazy(() => db.select().from(polls).where(eq(polls.slug, sql.placeholder("slug"))).prepare());
+  const byMessageStmt = lazy(() =>
+    db
+      .select()
+      .from(polls)
+      .where(eq(polls.messageId, sql.placeholder("messageId")))
+      .prepare(),
+  );
+  const openPollsStmt = lazy(() => db.select().from(polls).where(eq(polls.status, "open")).prepare());
+  const closedPollsStmt = lazy(() => db.select().from(polls).where(eq(polls.status, "closed")).prepare());
+  const duePollsStmt = lazy(() =>
+    db
+      .select({ id: polls.id, guildId: polls.guildId, kind: polls.kind })
+      .from(polls)
+      .where(and(eq(polls.status, "open"), lte(polls.closesAt, sql.placeholder("now"))))
+      .prepare(),
+  );
+  const tallyCountsStmt = lazy(() =>
+    db
+      .select({ optionKey: votes.optionKey, n: count() })
+      .from(votes)
+      .where(eq(votes.pollId, sql.placeholder("pollId")))
+      .groupBy(votes.optionKey)
+      .prepare(),
+  );
+  const tallyVotersStmt = lazy(() =>
+    db
+      .select({ voters: countDistinct(votes.userId) })
+      .from(votes)
+      .where(eq(votes.pollId, sql.placeholder("pollId")))
+      .prepare(),
+  );
+  const votesByPollStmt = lazy(() =>
+    db.select().from(votes).where(eq(votes.pollId, sql.placeholder("pollId"))).prepare(),
+  );
+  const closePollStmt = lazy(() =>
+    db
+      .update(polls)
+      .set({ status: "closed" })
+      .where(and(eq(polls.id, sql.placeholder("id")), eq(polls.status, "open")))
+      .returning()
+      .prepare(),
+  );
+  const cancelPollStmt = lazy(() =>
+    db
+      .update(polls)
+      .set({ status: "cancelled" })
+      .where(and(eq(polls.id, sql.placeholder("id")), eq(polls.status, "open")))
+      .returning()
+      .prepare(),
+  );
+  const resolvePollStmt = lazy(() =>
+    db
+      .update(polls)
+      .set({ status: "resolved" })
+      .where(eq(polls.id, sql.placeholder("id")))
+      .prepare(),
+  );
 
   /** Message IDs of currently open polls, so reactions elsewhere skip SQLite. */
   const openMessages = new Set<string>(
@@ -173,15 +194,15 @@ const makePollService = Effect.gen(function* () {
   }
 
   function get(id: number): Poll | undefined {
-    return getStmt.get({ id });
+    return getStmt().get({ id });
   }
 
   function bySlug(slug: string): Poll | undefined {
-    return bySlugStmt.get({ slug: normalizeSlug(slug) });
+    return bySlugStmt().get({ slug: normalizeSlug(slug) });
   }
 
   function byMessage(messageId: string): Poll | undefined {
-    return byMessageStmt.get({ messageId });
+    return byMessageStmt().get({ messageId });
   }
 
   /** Stores the poll, posts it, and seeds one reaction per option. */
@@ -237,12 +258,12 @@ const makePollService = Effect.gen(function* () {
   function tally(poll: Poll): Tally {
     const counts: Record<string, number> = {};
     for (const option of poll.options) counts[option.key] = 0;
-    const rows = tallyCountsStmt.all({ pollId: poll.id });
+    const rows = tallyCountsStmt().all({ pollId: poll.id });
     if (rows.length === 0) return { counts, voters: 0 };
     for (const row of rows) {
       if (Object.hasOwn(counts, row.optionKey)) counts[row.optionKey] = row.n;
     }
-    const voters = tallyVotersStmt.get({ pollId: poll.id })?.voters ?? 0;
+    const voters = tallyVotersStmt().get({ pollId: poll.id })?.voters ?? 0;
     return { counts, voters };
   }
 
@@ -361,7 +382,7 @@ const makePollService = Effect.gen(function* () {
    * that happened while the bot was offline.
    */
   const reconcile = Effect.fn("PollService.reconcile")(function* () {
-    const open = openPollsStmt.all();
+    const open = openPollsStmt().all();
     for (const poll of open) {
       if (!poll.messageId) continue;
       openMessages.add(poll.messageId);
@@ -384,25 +405,56 @@ const makePollService = Effect.gen(function* () {
   });
 
   const reconcilePoll = Effect.fnUntraced(function* (poll: Poll, messageId: string) {
+    const optionUsers = yield* Effect.forEach(
+      poll.options,
+      (option) =>
+        transport.reactionUsers(poll.channelId, messageId, option.emoji).pipe(
+          Effect.map((users) => [option.key, users] as const),
+        ),
+      { concurrency: 4 },
+    );
     const reacted = new Map<string, string[]>();
-    for (const option of poll.options) {
-      const users = yield* transport.reactionUsers(poll.channelId, messageId, option.emoji);
+    for (const [key, users] of optionUsers) {
       for (const userId of users) {
-        reacted.set(userId, [...(reacted.get(userId) ?? []), option.key]);
+        let keys = reacted.get(userId);
+        if (!keys) {
+          keys = [];
+          reacted.set(userId, keys);
+        }
+        keys.push(key);
       }
     }
 
-    const existing = votesByPollStmt.all({ pollId: poll.id });
+    const existing = votesByPollStmt().all({ pollId: poll.id });
+    let existingByUser: Map<string, Set<string>> | undefined;
+    if (poll.mode === "single") {
+      existingByUser = new Map();
+      for (const vote of existing) {
+        let keys = existingByUser.get(vote.userId);
+        if (!keys) {
+          keys = new Set();
+          existingByUser.set(vote.userId, keys);
+        }
+        keys.add(vote.optionKey);
+      }
+    }
     const wanted = new Set<string>();
     for (const [userId, keys] of reacted) {
       // Single choice with several reactions: keep the vote we already had.
-      const kept =
-        poll.mode === "single"
-          ? [
-              existing.find((v) => v.userId === userId && keys.includes(v.optionKey))
-                ?.optionKey ?? keys[0]!,
-            ]
-          : keys;
+      let kept = keys;
+      if (poll.mode === "single") {
+        let match: string | undefined;
+        const prev = existingByUser!.get(userId);
+        if (prev) {
+          for (const optionKey of prev) {
+            if (keys.includes(optionKey)) {
+              match = optionKey;
+              break;
+            }
+          }
+        }
+        kept = [match ?? keys[0]!];
+      }
       for (const key of kept) wanted.add(`${userId}\0${key}`);
     }
 
@@ -430,7 +482,7 @@ const makePollService = Effect.gen(function* () {
 
   /** Closes the poll now and runs its handler. Returns false if it was not open. */
   const close = Effect.fn("PollService.close")(function* (pollId: number) {
-    const poll = closePollStmt.get({ id: pollId });
+    const poll = closePollStmt().get({ id: pollId });
     if (!poll) return false;
     if (poll.messageId) openMessages.delete(poll.messageId);
 
@@ -460,7 +512,7 @@ const makePollService = Effect.gen(function* () {
     pollId: number,
     { messageDeleted = false } = {},
   ) {
-    const poll = cancelPollStmt.get({ id: pollId });
+    const poll = cancelPollStmt().get({ id: pollId });
     if (!poll) return false;
     if (poll.messageId) openMessages.delete(poll.messageId);
 
@@ -484,8 +536,8 @@ const makePollService = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     // Read before closing, so a poll closed here is resolved by its own close
     // after the message edit, not by the retry.
-    const pending = closedPollsStmt.all().filter((poll) => handlerOf(poll) !== undefined);
-    const due = duePollsStmt.all({ now });
+    const pending = closedPollsStmt().all().filter((poll) => handlerOf(poll) !== undefined);
+    const due = duePollsStmt().all({ now });
     for (const { id, guildId, kind } of due) {
       if (!handlerOf({ guildId, kind })) {
         if (!waiting.has(id)) {
@@ -583,7 +635,7 @@ const makePollService = Effect.gen(function* () {
         );
       }
       yield* handler.onClose(poll, pollTally ?? tally(poll));
-      resolvePollStmt.run({ id: poll.id });
+      resolvePollStmt().run({ id: poll.id });
     }).pipe(
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause)
@@ -658,6 +710,7 @@ const makePollService = Effect.gen(function* () {
     tally,
     castVote,
     removeVote,
+    tracksMessage: (messageId: string) => openMessages.has(messageId),
     reactionAdded,
     reactionRemoved,
     reactionsCleared,
