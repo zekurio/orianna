@@ -4,6 +4,9 @@ import { AtomRpc } from "effect/reactivity";
 import { RpcClient, RpcSerialization } from "effect/rpc";
 import { WebRpcs } from "../rpc.ts";
 
+/** How long idle query results stay cached after their page unmounts. */
+const QUERY_TTL = "1 minute";
+
 /** The calls in rpc.ts, as atoms, like `Api.query("session", undefined)`. */
 export class Api extends AtomRpc.Service<Api>()("orianna/web/Api", {
   group: WebRpcs,
@@ -11,6 +14,13 @@ export class Api extends AtomRpc.Service<Api>()("orianna/web/Api", {
     Layer.provide([FetchHttpClient.layer, RpcSerialization.layerNdjson]),
   ),
 }) {}
+
+// Queries default to QUERY_TTL so switching tabs reuses cached results while
+// keeping `withReactivity` invalidation listeners active. Pass `timeToLive: 0`
+// for live or transient queries.
+const rawQuery = Api.query;
+(Api as { query: typeof rawQuery }).query = (tag, payload, options) =>
+  rawQuery(tag, payload, options?.timeToLive === undefined ? { ...options, timeToLive: QUERY_TTL } : options);
 
 /** Everything shown of karma, refreshed when it's set differently. */
 export const KARMA_KEYS = ["karma"];
@@ -24,12 +34,9 @@ export const soundboardQuery = (guildId: string) =>
 
 /** The member's voice channel and what plays, which the soundboard page asks for every so often. */
 export const soundboardVoiceQuery = (guildId: string) =>
-  Api.query("soundboardVoice", { guildId }, { reactivityKeys: SOUND_KEYS });
+  Api.query("soundboardVoice", { guildId }, { reactivityKeys: SOUND_KEYS, timeToLive: 0 });
 
-/**
- * What the karma settings form offers. The karma page mounts it ahead with
- * `useAtomMount`, so the form is ready when it opens.
- */
+/** What the karma settings form offers, loaded when the settings dialog opens. */
 export const karmaSetupQuery = (guildId: string) =>
   Api.query("karmaSetup", { guildId }, { reactivityKeys: KARMA_KEYS });
 

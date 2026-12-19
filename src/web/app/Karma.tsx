@@ -8,7 +8,6 @@ import {
   lazy,
   Loading,
   Match,
-  onSettled,
   Repeat,
   Show,
   Switch,
@@ -16,20 +15,19 @@ import {
 } from "solid-js";
 import { ArrowClockwiseIcon, GearSixIcon, MagnifyingGlassIcon, ThumbsUpIcon } from "@/components/icons";
 import { cn } from "cn";
-import { FieldSkeleton, Placeholder, TextSkeleton } from "@/components/loading";
+import { Placeholder, TextSkeleton } from "@/components/loading";
 import { PageHeader } from "@/components/page";
 import { Problem } from "@/components/Problem";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { KarmaBoard, KarmaEntry } from "../rpc.ts";
-import { Api, KARMA_KEYS, karmaSetupQuery } from "./api.ts";
+import { Api, KARMA_KEYS } from "./api.ts";
 import { useSession } from "./App.tsx";
-import { useAtomMount, useAtomRefresh, useAtomValue } from "./atoms.ts";
+import { useAtomRefresh, useAtomValue } from "./atoms.ts";
 import { useGuild } from "./guild.tsx";
 import { useKarmaView } from "./karmaView.ts";
 
@@ -37,9 +35,12 @@ import { useKarmaView } from "./karmaView.ts";
 // search for members further down. Members with `karma.config` change karma
 // here too. A member's own karma is on their profile.
 
-// Few members may change karma, so the form's code loads only for them.
+// Few members may change karma, so the settings dialog and form load only for them.
 const loadForm = () => import("./KarmaForm.tsx");
-const KarmaSettings = lazy(() => loadForm().then(({ KarmaSettings }) => ({ default: KarmaSettings })));
+const prefetchForm = () => void loadForm();
+const KarmaSettingsDialog = lazy(() =>
+  loadForm().then(({ KarmaSettingsDialog }) => ({ default: KarmaSettingsDialog })),
+);
 
 const karmaQuery = (guildId: string) => Api.query("karma", { guildId }, { reactivityKeys: KARMA_KEYS });
 
@@ -50,7 +51,9 @@ export function KarmaPage() {
   const guild = useGuild();
   const karma = useAtomValue(() => karmaQuery(guild().id));
   const refresh = useAtomRefresh(() => karmaQuery(guild().id));
-  const { setSettingsOpen, enter } = useKarmaView();
+  const { settingsOpen, setSettingsOpen, enter } = useKarmaView();
+  // Kept mounted once opened so the dialog finishes fading out on close.
+  const settingsMounted = createMemo<boolean>((ever) => Boolean(ever || settingsOpen()));
   createEffect(
     () => guild().id,
     (guildId) => {
@@ -82,7 +85,13 @@ export function KarmaPage() {
               <ArrowClockwiseIcon />
             </Button>
             <Show when={guild().configKarma}>
-              <Button variant="outline" class="max-sm:w-8 max-sm:px-0" onClick={() => setSettingsOpen(true)}>
+              <Button
+                variant="outline"
+                class="max-sm:w-8 max-sm:px-0"
+                onClick={() => setSettingsOpen(true)}
+                onPointerEnter={prefetchForm}
+                onFocus={prefetchForm}
+              >
                 <GearSixIcon />
                 <span class="max-sm:sr-only">Settings</span>
               </Button>
@@ -90,8 +99,10 @@ export function KarmaPage() {
           </>
         }
       />
-      <Show when={guild().configKarma}>
-        <SettingsDialog />
+      <Show when={guild().configKarma && settingsMounted()}>
+        <Loading>
+          <KarmaSettingsDialog />
+        </Loading>
       </Show>
       <Switch>
         <Match when={view() === "loading"}>
@@ -108,40 +119,6 @@ export function KarmaPage() {
         </Match>
       </Switch>
     </>
-  );
-}
-
-/** The karma settings, over the page. */
-function SettingsDialog() {
-  const guild = useGuild();
-  const { settingsOpen, setSettingsOpen } = useKarmaView();
-  // The form and what it offers load with the page, so they're there as soon
-  // as the dialog opens.
-  useAtomMount(() => karmaSetupQuery(guild().id));
-  onSettled(() => void loadForm());
-  return (
-    <Dialog open={settingsOpen()} onOpenChange={setSettingsOpen}>
-      <DialogContent class="sm:max-w-2xl" aria-describedby={undefined}>
-        <DialogHeader>
-          <DialogTitle>Karma settings</DialogTitle>
-        </DialogHeader>
-        <Loading fallback={<KarmaSettingsSkeleton />}>
-          <KarmaSettings onCancel={() => setSettingsOpen(false)} onDone={() => setSettingsOpen(false)} />
-        </Loading>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-/** The settings form's fields, while they load, so the dialog doesn't jump when they come in. */
-export function KarmaSettingsSkeleton() {
-  return (
-    <Placeholder label="Loading the settings" class="grid gap-x-6 gap-y-5 sm:grid-cols-2">
-      <FieldSkeleton />
-      <FieldSkeleton />
-      <FieldSkeleton />
-      <FieldSkeleton />
-    </Placeholder>
   );
 }
 
@@ -189,7 +166,7 @@ function Off() {
       </EmptyHeader>
       <Show when={guild().configKarma}>
         <EmptyContent>
-          <Button onClick={() => setSettingsOpen(true)}>
+          <Button onClick={() => setSettingsOpen(true)} onPointerEnter={prefetchForm} onFocus={prefetchForm}>
             <GearSixIcon />
             Set up karma
           </Button>
@@ -245,7 +222,11 @@ function Board(props: { board: KarmaBoard }) {
 function SearchResults(props: { query: string }) {
   const guild = useGuild();
   const results = useAtomValue(() =>
-    Api.query("karmaSearch", { guildId: guild().id, query: props.query }, { reactivityKeys: KARMA_KEYS }),
+    Api.query(
+      "karmaSearch",
+      { guildId: guild().id, query: props.query },
+      { reactivityKeys: KARMA_KEYS, timeToLive: 0 },
+    ),
   );
   return (
     <>
