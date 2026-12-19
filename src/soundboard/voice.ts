@@ -1,13 +1,14 @@
-import { getVoiceManager, LiveKitRtcConnection, type VoiceConnectionLike } from "@fluxerjs/voice";
+import { Events } from "@fluxerjs/core";
+import type { VoiceConnectionLike, VoiceManager } from "@fluxerjs/voice";
 import { Context, Deferred, Duration, Effect, FiberMap, FiberSet, FileSystem, Layer, Semaphore } from "effect";
 import { refuse, UserError } from "../commands/command.ts";
-import { Fluxer, request } from "../fluxer.ts";
+import { Fluxer, listen, request } from "../fluxer.ts";
 import { tagLogs } from "../log.ts";
 
 // The bot in voice, for the soundboard: one connection per guild, through
-// @fluxerjs/voice. Every guild shares it, since fluxer.js keeps one voice
-// manager per client, and it has to be there before the bot logs in to learn
-// who's in which channel.
+// @fluxerjs/voice. Voice states are tracked directly from gateway events
+// before login, so @fluxerjs/voice and its native LiveKit addon stay unloaded
+// until a guild actually plays a sound.
 //
 // A sound plays in a fiber of its guild's, which waits out the sound and
 // then the idle time before leaving. The next sound replaces the fiber, so
@@ -75,7 +76,8 @@ export class Voice extends Context.Service<
     Effect.gen(function* () {
       const { client } = yield* Fluxer;
       const fs = yield* FileSystem.FileSystem;
-      const manager = getVoiceManager(client);
+      /** guildId -> userId -> channelId, tracked before login without loading @fluxerjs/voice. */
+      const voiceStates = new Map<string, Map<string, string>>();
       /** For what fluxer.js reports with events, logged like everything else. */
       const runFork = yield* FiberSet.makeRuntime<never>();
       /** Each guild's sound and the wait after it. */
@@ -89,34 +91,108 @@ export class Voice extends Context.Service<
         return lock;
       };
 
+      type VoiceModule = typeof import("@fluxerjs/voice");
+      interface VoiceRuntime {
+        readonly manager: VoiceManager;
+        readonly LiveKitRtcConnection: VoiceModule["LiveKitRtcConnection"];
+      }
+      let voice: VoiceRuntime | undefined;
+      let loading: Promise<VoiceRuntime> | undefined;
+      const loadVoice = Effect.suspend(() => {
+        if (voice) return Effect.succeed(voice);
+        return Effect.tryPromise(() => {
+          loading ??= import("@fluxerjs/voice").then(
+            (mod) => (voice = { manager: mod.getVoiceManager(client), LiveKitRtcConnection: mod.LiveKitRtcConnection }),
+            (err) => {
+              loading = undefined;
+              throw err;
+            },
+          );
+          return loading;
+        });
+      });
+
       const leave = (guildId: string) =>
         Effect.sync(() => {
           nowPlaying.delete(guildId);
-          if (manager.getConnection(guildId)) manager.leave(guildId);
+          if (voice?.manager.getConnection(guildId)) voice.manager.leave(guildId);
         });
+
+      yield* listen(Events.VoiceStatesSync, "syncing voice states", (data) =>
+        Effect.sync(() => {
+          let guildMap = voiceStates.get(data.guildId);
+          for (const vs of data.voiceStates) {
+            if (vs.channel_id) {
+              if (!guildMap) voiceStates.set(data.guildId, (guildMap = new Map()));
+              guildMap.set(vs.user_id, vs.channel_id);
+            } else if (guildMap) {
+              guildMap.delete(vs.user_id);
+            }
+          }
+          if (guildMap && guildMap.size === 0) voiceStates.delete(data.guildId);
+        }),
+      );
+
+      yield* listen(Events.VoiceStateUpdate, "updating voice state", (data) =>
+        Effect.sync(() => {
+          const guildId = data.guild_id;
+          if (!guildId) return;
+          if (data.channel_id) {
+            let guildMap = voiceStates.get(guildId);
+            if (!guildMap) voiceStates.set(guildId, (guildMap = new Map()));
+            guildMap.set(data.user_id, data.channel_id);
+          } else {
+            const guildMap = voiceStates.get(guildId);
+            if (!guildMap) return;
+            guildMap.delete(data.user_id);
+            if (guildMap.size === 0) voiceStates.delete(guildId);
+          }
+        }),
+      );
+
+      yield* listen(Events.GuildDelete, "cleaning up voice state", (guild) =>
+        FiberMap.remove(sessions, guild.id).pipe(
+          Effect.andThen(leave(guild.id)),
+          Effect.andThen(
+            Effect.sync(() => {
+              voiceStates.delete(guild.id);
+              locks.delete(guild.id);
+            }),
+          ),
+        ),
+      );
 
       // Without this the bot would sit in voice after it shuts down, until
       // Fluxer notices it's gone.
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => {
+          if (!voice) return;
           for (const guildId of client.guilds.keys()) {
-            if (manager.getConnection(guildId)) manager.leave(guildId);
+            if (voice.manager.getConnection(guildId)) voice.manager.leave(guildId);
           }
         }),
       );
 
       /** The connection in `channelId`, joining it, or moving there from elsewhere in the guild. */
       const connect = Effect.fnUntraced(function* (guildId: string, channelId: string) {
-        const current = manager.getConnection(guildId);
-        const connected = current instanceof LiveKitRtcConnection ? current.isConnected() : current !== undefined;
-        if (current && connected && current.channel.id === channelId) return current;
-        if (current) manager.leave(guildId);
+        if (voice) {
+          const current = voice.manager.getConnection(guildId);
+          const connected =
+            current instanceof voice.LiveKitRtcConnection ? current.isConnected() : current !== undefined;
+          if (current && connected && current.channel.id === channelId) return current;
+          if (current) voice.manager.leave(guildId);
+        }
 
         const cannotJoin = refuse(`Couldn't join <#${channelId}>. The bot needs View Channel, Connect and Speak there.`);
         const channel = yield* request("finding a voice channel", () => client.channels.resolve(channelId)).pipe(
           Effect.catch((err) => Effect.logWarning(err.message).pipe(Effect.andThen(cannotJoin))),
         );
         if (!channel.isVoice()) return yield* refuse(`<#${channelId}> isn't a voice channel.`);
+        const { manager } = yield* loadVoice.pipe(
+          Effect.catch((err) =>
+            Effect.logWarning(`loading voice failed: ${err.message}`).pipe(Effect.andThen(Effect.fail(COULD_NOT_PLAY))),
+          ),
+        );
         const connection = yield* request("joining a voice channel", () => manager.join(channel)).pipe(
           Effect.catch((err) => Effect.logWarning(`guild ${guildId}: ${err.message}`).pipe(Effect.andThen(cannotJoin))),
         );
@@ -174,7 +250,7 @@ export class Voice extends Context.Service<
       return {
         channelOf: (guildId, userId) =>
           Effect.sync(() => {
-            const channelId = manager.getVoiceChannelId(guildId, userId);
+            const channelId = voiceStates.get(guildId)?.get(userId);
             if (!channelId) return null;
             const channel = client.channels.get(channelId);
             return { id: channelId, name: (channel && "name" in channel && channel.name) || channelId };
