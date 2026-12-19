@@ -1,6 +1,7 @@
 import type { BuildOutput, BunPlugin } from "bun";
 import tailwind from "bun-plugin-tailwind";
 import type { Encoding, WebFile } from "../src/web/assets.ts";
+import { emojiList } from "../src/web/emojiList.ts";
 import cn from "./cn.ts";
 import solid from "./solid.ts";
 import voice, { VOICE_EXTERNALS } from "./voice.ts";
@@ -94,7 +95,34 @@ const stripShortcodes: BunPlugin = {
   },
 };
 
+/** Pre-compresses `body` into `<name>.<encoding>` sidecars when compressible and smaller. */
+async function compressSidecars(
+  name: string,
+  type: string,
+  body: Uint8Array<ArrayBuffer>,
+): Promise<readonly Encoding[]> {
+  if (!COMPRESSIBLE.test(type)) return [];
+  const compressed = await Promise.all(
+    ENCODINGS.map(async (encoding) => {
+      const out = await compress(body, encoding);
+      if (out.byteLength >= body.byteLength) return undefined;
+      await Bun.write(`${WEB}/${name}.${encoding}`, out);
+      return encoding;
+    }),
+  );
+  return compressed.filter((e): e is Encoding => e !== undefined);
+}
+
 await Bun.$`rm -rf ${WEB}`;
+
+// Build the Unicode emoji catalog once at build time as a content-hashed
+// static asset so it stays out of main.js bytecode and browsers cache it
+// immutably with brotli/gzip negotiation.
+const emojiBody = new TextEncoder().encode(emojiList());
+const emojiHash = Bun.hash(emojiBody).toString(36);
+const emojiName = `unicode-emoji-${emojiHash}.json`;
+const emojiType = "application/json;charset=utf-8";
+
 const web = check(
   await Bun.build({
     entrypoints: ["./src/web/app/index.html"],
@@ -105,42 +133,39 @@ const web = check(
     // Pages few members open, like the Admin tab, load when they do.
     splitting: true,
     minify: true,
-    define,
+    define: { ...define, ORIANNA_EMOJI_URL: JSON.stringify(`/${emojiName}`) },
     plugins: [tailwind, solid, cn],
   }),
 );
 
 const extractedFonts = new Map<string, { readonly file: WebFile; readonly bytes: Uint8Array }>();
 
-const outputFiles = await Promise.all(
-  web.outputs.map(async (output): Promise<WebFile> => {
-    const name = output.path.slice(output.path.lastIndexOf("/") + 1);
-    let body = new Uint8Array(await output.arrayBuffer());
-    if (output.type.startsWith("text/css")) {
-      const css = extractFonts(unlowered(new TextDecoder().decode(body)), extractedFonts);
-      body = new TextEncoder().encode(css);
-      await Bun.write(output.path, body);
-    }
-    let encodings: Encoding[] = [];
-    // Images and fonts are compressed already.
-    if (COMPRESSIBLE.test(output.type)) {
-      const compressed = await Promise.all(
-        ENCODINGS.map(async (encoding) => {
-          const out = await compress(body, encoding);
-          if (out.byteLength >= body.byteLength) return undefined;
-          await Bun.write(`${WEB}/${name}.${encoding}`, out);
-          return encoding;
-        }),
-      );
-      encodings = compressed.filter((e): e is Encoding => e !== undefined);
-    }
-    return { name, type: output.type, etag: Bun.hash(body).toString(36), encodings };
-  }),
-);
+const [outputFiles, emojiFile] = await Promise.all([
+  Promise.all(
+    web.outputs.map(async (output): Promise<WebFile> => {
+      const name = output.path.slice(output.path.lastIndexOf("/") + 1);
+      let body = new Uint8Array(await output.arrayBuffer());
+      if (output.type.startsWith("text/css")) {
+        const css = extractFonts(unlowered(new TextDecoder().decode(body)), extractedFonts);
+        body = new TextEncoder().encode(css);
+        await Bun.write(output.path, body);
+      }
+      const encodings = await compressSidecars(name, output.type, body);
+      return { name, type: output.type, etag: Bun.hash(body).toString(36), encodings };
+    }),
+  ),
+  (async (): Promise<WebFile> => {
+    const [, encodings] = await Promise.all([
+      Bun.write(`${WEB}/${emojiName}`, emojiBody),
+      compressSidecars(emojiName, emojiType, emojiBody),
+    ]);
+    return { name: emojiName, type: emojiType, etag: emojiHash, encodings };
+  })(),
+]);
 
 await Promise.all(Array.from(extractedFonts.values(), ({ file, bytes }) => Bun.write(`${WEB}/${file.name}`, bytes)));
 
-const files: WebFile[] = [...outputFiles, ...Array.from(extractedFonts.values(), ({ file }) => file)];
+const files: WebFile[] = [...outputFiles, emojiFile, ...Array.from(extractedFonts.values(), ({ file }) => file)];
 
 check(
   await Bun.build({

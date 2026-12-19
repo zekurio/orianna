@@ -28,7 +28,6 @@ import {
 } from "../soundboard/manage.ts";
 import { type SoundSummary, Sounds } from "../soundboard/sounds.ts";
 import { Voice } from "../soundboard/voice.ts";
-import { unicodeEmoji } from "./emoji.ts";
 import {
   Authentication,
   CallLog,
@@ -525,8 +524,6 @@ export const HandlersLive = WebRpcs.toLayer(
             (s) => s.commands.length > 0,
           );
         }).pipe(hide("listing the commands")),
-
-      unicodeEmoji: () => Effect.sync(unicodeEmoji).pipe(hide("listing the emoji")),
 
       karma: () =>
         inGuild(

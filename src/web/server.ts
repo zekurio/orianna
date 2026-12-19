@@ -4,7 +4,11 @@ import { HttpEffect } from "effect/http";
 import { RpcSerialization, RpcServer } from "effect/rpc";
 import { AppConfig, ConfigError, type WebConfig } from "../config.ts";
 import { type FluxerError, logFailure } from "../fluxer.ts";
+import { Guilds } from "../guilds.ts";
 import { millis, tagLogs } from "../log.ts";
+import { GuildAccess } from "../permissions/rules.ts";
+import { currentSoundboard } from "../soundboard/manage.ts";
+import { Sounds } from "../soundboard/sounds.ts";
 import { appRoutes } from "./assets.ts";
 import { FluxerOAuth } from "./fluxer.ts";
 import { AuthenticationLive, CallLogLive, HandlersLive } from "./handlers.ts";
@@ -26,6 +30,10 @@ import { randomToken, SESSION_COOKIE, SESSION_TTL, Sessions } from "./sessions.t
 /** Holds the state and PKCE verifier while the browser is away signing in. */
 const LOGIN_COOKIE = "orianna_login";
 const CALLBACK_PATH = "/auth/callback";
+const SOUND_AUDIO_PATH = "/api/guilds/:guildId/sounds/:id/audio";
+const NUMERIC_ID = /^[0-9]+$/;
+const AUDIO_CACHE_CONTROL = "private, max-age=3600";
+const NO_STORE = { "Cache-Control": "no-store" };
 /** As long as a code from Fluxer lasts. */
 const LOGIN_TTL = Duration.minutes(10);
 const PROBLEM = "The bot ran into a problem. Its log says what happened.";
@@ -33,11 +41,19 @@ const STARTING = "The bot is still starting. Try again in a moment.";
 /** How long a request waits for the bot to finish starting. */
 const STARTUP_WAIT_MS = 30_000;
 
-type Services = OAuth | Sessions;
-type Handler = (req: BunRequest) => Effect.Effect<Response, FluxerError, Services>;
+type Services = OAuth | Sessions | Guilds;
+type Handler<T extends string = string> = (
+  req: BunRequest<T>,
+) => Effect.Effect<Response, FluxerError | ConfigError, Services>;
 
 /** What WebServer answers once it's built, by route. */
-type Routes = Record<"login" | "callback" | "logout" | "rpc", (req: BunRequest) => Promise<Response>>;
+interface Routes {
+  readonly login: (req: BunRequest) => Promise<Response>;
+  readonly callback: (req: BunRequest) => Promise<Response>;
+  readonly logout: (req: BunRequest) => Promise<Response>;
+  readonly rpc: (req: BunRequest) => Promise<Response>;
+  readonly soundAudio: (req: BunRequest<typeof SOUND_AUDIO_PATH>) => Promise<Response>;
+}
 
 /** The web interface's server, listening from the start, waiting for the routes the bot answers. */
 export class WebListener extends Context.Service<
@@ -68,20 +84,38 @@ const listen = Effect.fnUntraced(function* (web: WebConfig) {
   const development = !process.env.ORIANNA_WEB_FILES;
   const app = process.env.ORIANNA_WEB_FILES
     ? appRoutes(JSON.parse(process.env.ORIANNA_WEB_FILES))
-    : { files: {}, page: (yield* Effect.promise(() => import("./app/index.html"))).default };
+    : {
+        files: {
+          "/unicode-emoji.json": async (req: Request) => {
+            if (req.method !== "GET" && req.method !== "HEAD") {
+              return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
+            }
+            const { unicodeEmojiJson } = await import("./emoji.ts");
+            const body = unicodeEmojiJson();
+            return new Response(req.method === "HEAD" ? null : body, {
+              headers: {
+                "Content-Type": "application/json;charset=utf-8",
+                "Content-Length": String(body.byteLength),
+                "Cache-Control": "no-cache",
+              },
+            });
+          },
+        } as Record<string, (req: Request) => Response | Promise<Response>>,
+        page: (yield* Effect.promise(() => import("./app/index.html"))).default,
+      };
   let routes: Routes | undefined;
   const ready = Promise.withResolvers<Routes>();
   const later =
-    (route: keyof Routes) =>
-    (req: BunRequest): Promise<Response> =>
+    <K extends keyof Routes>(route: K): Routes[K] =>
+    ((req: Parameters<Routes[K]>[0]): Promise<Response> =>
       routes
-        ? routes[route](req)
+        ? (routes[route] as (req: Parameters<Routes[K]>[0]) => Promise<Response>)(req)
         : Promise.race([
-            ready.promise.then((routes) => routes[route](req)),
+            ready.promise.then((r) => (r[route] as (req: Parameters<Routes[K]>[0]) => Promise<Response>)(req)),
             Bun.sleep(STARTUP_WAIT_MS).then(
               () => new Response(STARTING, { status: 503, headers: { "Retry-After": "5" } }),
             ),
-          ]);
+          ])) as Routes[K];
   // The RPC client posts to /rpc/, with the slash.
   const rpcRoute = { POST: later("rpc") };
 
@@ -98,6 +132,7 @@ const listen = Effect.fnUntraced(function* (web: WebConfig) {
           "/auth/login": { GET: later("login") },
           [CALLBACK_PATH]: { GET: later("callback") },
           "/auth/logout": { POST: later("logout") },
+          [SOUND_AUDIO_PATH]: { GET: later("soundAudio") },
           "/rpc": rpcRoute,
           "/rpc/": rpcRoute,
           // The app routes in the browser, so every other page is the app.
@@ -155,8 +190,8 @@ const serve = (web: WebConfig) =>
        * how long it took at `level`.
        */
       const route =
-        (label: string, handler: Handler, level: "Info" | "Debug" = "Info") =>
-        (req: BunRequest) =>
+        <T extends string = string>(label: string, handler: Handler<T>, level: "Info" | "Debug" = "Info") =>
+        (req: BunRequest<T>) =>
           run(
             handler(req).pipe(
               Effect.catchCause((cause) =>
@@ -240,6 +275,42 @@ const serve = (web: WebConfig) =>
           return new Response(null, { status: 204 });
         });
 
+      const soundAudio: Handler<typeof SOUND_AUDIO_PATH> = (req) =>
+        Effect.gen(function* () {
+          const token = req.cookies.get(SESSION_COOKIE);
+          const userId = token ? yield* (yield* Sessions).find(token) : undefined;
+          if (!userId) return new Response("Sign in to listen to sounds.", { status: 401, headers: NO_STORE });
+
+          const { guildId, id: rawId } = req.params;
+          if (!NUMERIC_ID.test(guildId) || !NUMERIC_ID.test(rawId)) {
+            return new Response("There's no such sound.", { status: 404, headers: NO_STORE });
+          }
+          const soundId = Number(rawId);
+          if (!Number.isSafeInteger(soundId) || soundId <= 0) {
+            return new Response("There's no such sound.", { status: 404, headers: NO_STORE });
+          }
+
+          const guilds = yield* Guilds;
+          if (!(yield* guilds.ids).includes(guildId)) {
+            return new Response("You aren't a member of this server.", { status: 403, headers: NO_STORE });
+          }
+          const context = yield* guilds.context(guildId);
+          return yield* Effect.gen(function* () {
+            const permissions = yield* (yield* GuildAccess)
+              .permissionsOf(userId)
+              .pipe(Effect.catchTag("UserError", () => Effect.succeed(undefined)));
+            if (!permissions) {
+              return new Response("You aren't a member of this server.", { status: 403, headers: NO_STORE });
+            }
+            if (!(yield* currentSoundboard)) {
+              return new Response("The soundboard is off in this server.", { status: 404, headers: NO_STORE });
+            }
+            const sound = yield* (yield* Sounds).withAudio(soundId);
+            if (!sound) return new Response("There's no such sound.", { status: 404, headers: NO_STORE });
+            return audioResponse(req, sound.id, sound.audio);
+          }).pipe(Effect.provideContext(context));
+        });
+
       // Each call in a request is logged on its own, so the request is only
       // logged at `debug`.
       const listener = yield* WebListener;
@@ -255,6 +326,7 @@ const serve = (web: WebConfig) =>
           sameOrigin((req) => Effect.promise(() => rpc(req).then((res) => compressed(req, res)))),
           "Debug",
         ),
+        soundAudio: route("loading a sound", soundAudio),
       });
     }),
   );
@@ -289,6 +361,101 @@ function redirect(location: string): Response {
 
 function backToApp(error: SignInError): Response {
   return redirect(`/?error=${error}`);
+}
+
+/** Serves stored Opus WebM bytes directly (already compressed) with ETag and byte-range support. */
+function audioResponse(req: Request, soundId: number, raw: Uint8Array): Response {
+  // bun:sqlite BLOBs are backed by a non-shared ArrayBuffer; narrow the view without copying.
+  const audio = new Uint8Array(raw.buffer as ArrayBuffer, raw.byteOffset, raw.byteLength);
+  const total = audio.byteLength;
+  const etag = `"${soundId}-${total}-${Bun.hash(audio).toString(36)}"`;
+  if (etagMatches(req.headers.get("if-none-match"), etag)) {
+    return new Response(null, {
+      status: 304,
+      headers: {
+        ETag: etag,
+        "Cache-Control": AUDIO_CACHE_CONTROL,
+        Vary: "Cookie",
+      },
+    });
+  }
+
+  const rangeHeader = req.headers.get("range");
+  const ifRange = req.headers.get("if-range");
+  if (rangeHeader && (!ifRange || ifRange.trim() === etag)) {
+    const parsed = parseByteRange(rangeHeader, total);
+    if (parsed === "unsatisfiable") {
+      return new Response(null, {
+        status: 416,
+        headers: {
+          "Content-Range": `bytes */${total}`,
+          ETag: etag,
+          "Cache-Control": AUDIO_CACHE_CONTROL,
+          Vary: "Cookie",
+        },
+      });
+    }
+    if (parsed) {
+      const slice = audio.subarray(parsed.start, parsed.end + 1);
+      return new Response(slice, {
+        status: 206,
+        headers: {
+          "Content-Type": "audio/webm",
+          "Content-Length": String(slice.byteLength),
+          "Content-Range": `bytes ${parsed.start}-${parsed.end}/${total}`,
+          "Accept-Ranges": "bytes",
+          ETag: etag,
+          "Cache-Control": AUDIO_CACHE_CONTROL,
+          Vary: "Cookie",
+        },
+      });
+    }
+  }
+
+  return new Response(audio, {
+    status: 200,
+    headers: {
+      "Content-Type": "audio/webm",
+      "Content-Length": String(total),
+      "Accept-Ranges": "bytes",
+      ETag: etag,
+      "Cache-Control": AUDIO_CACHE_CONTROL,
+      Vary: "Cookie",
+    },
+  });
+}
+
+function etagMatches(header: string | null, etag: string): boolean {
+  if (!header) return false;
+  const trimmed = header.trim();
+  if (trimmed === "*") return true;
+  for (const part of trimmed.split(",")) {
+    const candidate = part.trim();
+    if (candidate === etag || candidate === `W/${etag}`) return true;
+  }
+  return false;
+}
+
+function parseByteRange(
+  header: string,
+  total: number,
+): { readonly start: number; readonly end: number } | "unsatisfiable" | undefined {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  if (!match) return undefined;
+  const [, rawStart, rawEnd] = match;
+  if (!rawStart && !rawEnd) return undefined;
+  if (total === 0) return "unsatisfiable";
+  if (!rawStart) {
+    const suffix = Number(rawEnd);
+    if (Number.isNaN(suffix) || suffix <= 0) return "unsatisfiable";
+    return { start: Math.max(0, total - suffix), end: total - 1 };
+  }
+  const start = Number(rawStart);
+  const end = rawEnd ? Math.min(Number(rawEnd), total - 1) : total - 1;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start >= total || start > end) {
+    return "unsatisfiable";
+  }
+  return { start, end };
 }
 
 /** The PKCE S256 challenge for `verifier`. */

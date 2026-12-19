@@ -384,18 +384,19 @@ export const CommandSection = Schema.Struct({
 export type CommandSection = typeof CommandSection.Type;
 
 /** A Unicode emoji for the picker, named the way Fluxer names it. */
-export const UnicodeEmoji = Schema.Struct({
-  unicode: Schema.String,
+export interface UnicodeEmoji {
+  readonly unicode: string;
   /** Without the colons, like `star`. */
-  name: Schema.String,
+  readonly name: string;
   /** Every name and keyword it can be found by, in lowercase. */
-  terms: Schema.Array(Schema.String),
-});
-export type UnicodeEmoji = typeof UnicodeEmoji.Type;
+  readonly terms: readonly string[];
+}
 
 /** One of Fluxer's emoji categories, like People or Food. */
-export const EmojiCategory = Schema.Struct({ label: Schema.String, emojis: Schema.Array(UnicodeEmoji) });
-export type EmojiCategory = typeof EmojiCategory.Type;
+export interface EmojiCategory {
+  readonly label: string;
+  readonly emojis: readonly UnicodeEmoji[];
+}
 
 export const WebRpcs = RpcGroup.make(
   /** Who is signed in, and what the app needs to show them. */
@@ -425,8 +426,6 @@ export const WebRpcs = RpcGroup.make(
     success: Schema.Array(SettingsChangeInfo),
     error: Refused,
   }),
-  /** The Unicode emoji, in Fluxer's categories, for the emoji picker. */
-  Rpc.make("unicodeEmoji", { success: Schema.Array(EmojiCategory) }),
   /** The karma scoreboard, null while karma is off. */
   Rpc.make("karma", { payload: { guildId: GuildId }, success: Schema.NullOr(KarmaBoard) }),
   /** Members with karma whose names match `query`, most karma first. */
