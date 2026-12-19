@@ -72,46 +72,79 @@ export class Sounds extends Context.Service<
       const db = yield* Database;
       const { id: guildId } = yield* CurrentGuild;
 
-      /** The guild's sounds with that name, without their audio. */
-      const named = (name: string) =>
-        db
-          .select(SUMMARY)
-          .from(sounds)
-          .where(and(eq(sounds.guildId, guildId), eq(sounds.name, name)));
+      /** The guild's sounds, by name, without their audio. */
+      const listStmt = db
+        .select(SUMMARY)
+        .from(sounds)
+        .where(eq(sounds.guildId, guildId))
+        .orderBy(asc(sounds.name))
+        .prepare();
+
+      const countStmt = db.select({ n: count() }).from(sounds).where(eq(sounds.guildId, guildId)).prepare();
+
+      const byIdStmt = db
+        .select(SUMMARY)
+        .from(sounds)
+        .where(and(eq(sounds.guildId, guildId), eq(sounds.id, sql.placeholder("id"))))
+        .prepare();
+
+      const byNameStmt = db
+        .select(SUMMARY)
+        .from(sounds)
+        .where(and(eq(sounds.guildId, guildId), eq(sounds.name, sql.placeholder("name"))))
+        .prepare();
+
+      const hasNameStmt = db
+        .select({ one: sql<number>`1` })
+        .from(sounds)
+        .where(and(eq(sounds.guildId, guildId), eq(sounds.name, sql.placeholder("name"))))
+        .prepare();
+
+      const withAudioStmt = db
+        .select()
+        .from(sounds)
+        .where(and(eq(sounds.guildId, guildId), eq(sounds.id, sql.placeholder("id"))))
+        .prepare();
+
+      const nameTakenByOtherStmt = db
+        .select({ id: sounds.id })
+        .from(sounds)
+        .where(
+          and(
+            eq(sounds.guildId, guildId),
+            eq(sounds.name, sql.placeholder("name")),
+            ne(sounds.id, sql.placeholder("id")),
+          ),
+        )
+        .prepare();
+
+      const removeStmt = db
+        .delete(sounds)
+        .where(and(eq(sounds.guildId, guildId), eq(sounds.id, sql.placeholder("id"))))
+        .returning({ id: sounds.id })
+        .prepare();
+
+      const playedStmt = db
+        .update(sounds)
+        .set({ plays: sql`${sounds.plays} + 1` })
+        .where(and(eq(sounds.guildId, guildId), eq(sounds.id, sql.placeholder("id"))))
+        .prepare();
 
       return {
-        list: Effect.sync(() =>
-          db.select(SUMMARY).from(sounds).where(eq(sounds.guildId, guildId)).orderBy(asc(sounds.name)).all(),
-        ),
+        list: Effect.sync(() => listStmt.all()),
 
-        count: Effect.sync(
-          () => db.select({ n: count() }).from(sounds).where(eq(sounds.guildId, guildId)).get()?.n ?? 0,
-        ),
+        count: Effect.sync(() => countStmt.get()?.n ?? 0),
 
-        byId: (id) =>
-          Effect.sync(() =>
-            db
-              .select(SUMMARY)
-              .from(sounds)
-              .where(and(eq(sounds.guildId, guildId), eq(sounds.id, id)))
-              .get(),
-          ),
+        byId: (id) => Effect.sync(() => byIdStmt.get({ id })),
 
-        byName: (name) => Effect.sync(() => named(name).get()),
+        byName: (name) => Effect.sync(() => byNameStmt.get({ name })),
 
-        withAudio: (id) =>
-          Effect.sync(() =>
-            db
-              .select()
-              .from(sounds)
-              .where(and(eq(sounds.guildId, guildId), eq(sounds.id, id)))
-              .get(),
-          ),
+        withAudio: (id) => Effect.sync(() => withAudioStmt.get({ id })),
 
         add: (sound) =>
           Effect.gen(function* () {
             // Everything here runs synchronously, so nothing can take the name in between.
-            if (named(sound.name).get()) return yield* new SoundNameTaken({ name: sound.name });
+            if (hasNameStmt.get({ name: sound.name })) return yield* new SoundNameTaken({ name: sound.name });
             return db
               .insert(sounds)
               .values({
@@ -131,12 +164,9 @@ export class Sounds extends Context.Service<
 
         edit: (id, change) =>
           Effect.gen(function* () {
-            const taken = db
-              .select({ id: sounds.id })
-              .from(sounds)
-              .where(and(eq(sounds.guildId, guildId), eq(sounds.name, change.name), ne(sounds.id, id)))
-              .get();
-            if (taken) return yield* new SoundNameTaken({ name: change.name });
+            if (nameTakenByOtherStmt.get({ name: change.name, id })) {
+              return yield* new SoundNameTaken({ name: change.name });
+            }
             return db
               .update(sounds)
               .set({
@@ -155,22 +185,11 @@ export class Sounds extends Context.Service<
               .get();
           }),
 
-        remove: (id) =>
-          Effect.sync(
-            () =>
-              db
-                .delete(sounds)
-                .where(and(eq(sounds.guildId, guildId), eq(sounds.id, id)))
-                .returning({ id: sounds.id })
-                .get() !== undefined,
-          ),
+        remove: (id) => Effect.sync(() => removeStmt.get({ id }) !== undefined),
 
         played: (id) =>
           Effect.sync(() => {
-            db.update(sounds)
-              .set({ plays: sql`${sounds.plays} + 1` })
-              .where(and(eq(sounds.guildId, guildId), eq(sounds.id, id)))
-              .run();
+            playedStmt.run({ id });
           }),
       };
     }),

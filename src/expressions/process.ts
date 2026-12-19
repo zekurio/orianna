@@ -229,13 +229,30 @@ const makeImageMagick = Effect.gen(function* () {
 
   /**
    * Crops and scales every piece in one `magick` run, so the image is decoded
-   * once. Each piece is written to a file of its own, in a directory that is
-   * removed afterwards.
+   * once. A single piece is written straight to stdout; multiple pieces go to
+   * files in a temporary directory that is removed afterwards.
    */
   function render(image: Uint8Array, info: ImageInfo, regions: Region[], side: number) {
+    const animated = info.frames > 1;
+    const type = animated ? WEBP : PNG;
+    if (regions.length === 1) {
+      const r = regions[0]!;
+      return magickOrExplain(image, [
+        input(info.type),
+        // The pieces carry no EXIF orientation, so apply it to the pixels.
+        "-auto-orient",
+        // Animation frames may only hold what changed; make each a full picture first.
+        "-coalesce",
+        ...(animated ? ["-quality", WEBP_QUALITY] : []),
+        "-crop",
+        `${r.width}x${r.height}+${r.left}+${r.top}`,
+        "+repage",
+        "-resize",
+        `${side}x${side}>`,
+        `${type.ext}:-`,
+      ]).pipe(Effect.map((bytes): ProcessedImage[] => [{ image: bytes, type }]));
+    }
     return Effect.gen(function* () {
-      const animated = info.frames > 1;
-      const type = animated ? WEBP : PNG;
       const dir = yield* fs.makeTempDirectoryScoped({ prefix: "orianna-" }).pipe(Effect.orDie);
       const files = regions.map((_, i) => path.join(dir, `${i}.${type.ext}`));
       yield* magickOrExplain(image, [

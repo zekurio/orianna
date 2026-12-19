@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, gt, inArray, ne, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, lte, ne, sql } from "drizzle-orm";
 import { Context, Effect, Layer, Semaphore } from "effect";
 import type { KarmaConfig, KarmaRule } from "../config.ts";
 import { Database, type Transaction } from "../db/index.ts";
@@ -90,6 +90,114 @@ export class Karma extends Context.Service<
       // One change at a time, so the rules see each in turn, and act on them in order.
       const lock = yield* Semaphore.make(1);
 
+      const votedStmt = db
+        .select({ one: sql<number>`1` })
+        .from(karmaVotes)
+        .where(
+          and(
+            eq(karmaVotes.messageId, sql.placeholder("messageId")),
+            eq(karmaVotes.voterId, sql.placeholder("voterId")),
+          ),
+        )
+        .prepare();
+
+      const ofStmt = db
+        .select({ value: karma.value })
+        .from(karma)
+        .where(and(eq(karma.guildId, guildId), eq(karma.userId, sql.placeholder("userId"))))
+        .prepare();
+
+      const topStmt = db
+        .select({ userId: karma.userId, value: karma.value })
+        .from(karma)
+        .where(and(eq(karma.guildId, guildId), ne(karma.value, 0)))
+        .orderBy(desc(karma.value))
+        .limit(sql.placeholder("limit"))
+        .prepare();
+
+      const rankedTopStmt = db
+        .select({ userId: karma.userId, value: karma.value })
+        .from(karma)
+        .where(and(eq(karma.guildId, guildId), ne(karma.value, 0)))
+        .orderBy(desc(karma.value), asc(karma.userId))
+        .limit(sql.placeholder("limit"))
+        .prepare();
+
+      const rankedAllStmt = db
+        .select({ userId: karma.userId, value: karma.value })
+        .from(karma)
+        .where(and(eq(karma.guildId, guildId), ne(karma.value, 0)))
+        .orderBy(desc(karma.value), asc(karma.userId))
+        .prepare();
+
+      // When value > 0, every row with value > ? is already non-zero, letting
+      // SQLite count straight from karma_guild_id_value_idx without filtering.
+      const countAbovePosStmt = db
+        .select({ n: count() })
+        .from(karma)
+        .where(and(eq(karma.guildId, guildId), gt(karma.value, sql.placeholder("value"))))
+        .prepare();
+
+      const countAboveNegStmt = db
+        .select({ n: count() })
+        .from(karma)
+        .where(and(eq(karma.guildId, guildId), gt(karma.value, sql.placeholder("value")), ne(karma.value, 0)))
+        .prepare();
+
+      const countBetweenStmt = db
+        .select({ n: count() })
+        .from(karma)
+        .where(
+          and(
+            eq(karma.guildId, guildId),
+            gt(karma.value, sql.placeholder("lo")),
+            lte(karma.value, sql.placeholder("hi")),
+          ),
+        )
+        .prepare();
+
+      const countBetweenNe0Stmt = db
+        .select({ n: count() })
+        .from(karma)
+        .where(
+          and(
+            eq(karma.guildId, guildId),
+            gt(karma.value, sql.placeholder("lo")),
+            lte(karma.value, sql.placeholder("hi")),
+            ne(karma.value, 0),
+          ),
+        )
+        .prepare();
+
+      const recentVotesStmt = db
+        .select({ votedAt: karmaVotes.votedAt })
+        .from(karmaVotes)
+        .where(
+          and(
+            eq(karmaVotes.guildId, guildId),
+            eq(karmaVotes.voterId, sql.placeholder("voterId")),
+            gt(karmaVotes.votedAt, sql.placeholder("since")),
+          ),
+        )
+        .orderBy(asc(karmaVotes.votedAt))
+        .prepare();
+
+      const givenVotesStmt = db
+        .select({ n: count() })
+        .from(karmaVotes)
+        .where(
+          and(
+            eq(karmaVotes.guildId, guildId),
+            eq(karmaVotes.voterId, sql.placeholder("voterId")),
+            gt(karmaVotes.votedAt, sql.placeholder("since")),
+          ),
+        )
+        .prepare();
+
+      function countAbove(value: number): number {
+        return (value > 0 ? countAbovePosStmt : countAboveNegStmt).get({ value })?.n ?? 0;
+      }
+
       /** Adds `amount` to the member's karma. */
       function add(tx: Transaction, userId: string, amount: number): Change {
         const { value } = tx
@@ -144,28 +252,13 @@ export class Karma extends Context.Service<
 
       /** Whether the member already voted on the message. */
       const voted = (messageId: string, voterId: string) =>
-        db
-          .select()
-          .from(karmaVotes)
-          .where(and(eq(karmaVotes.messageId, messageId), eq(karmaVotes.voterId, voterId)))
-          .get() !== undefined;
+        votedStmt.get({ messageId, voterId }) !== undefined;
 
       /** Records a vote and what it changes, unless the member voted on the message already or used up their hour. */
       function vote(config: KarmaConfig, messageId: string, voterId: string, authorId: string, value: 1 | -1) {
         return db.transaction((tx): Change[] => {
           const now = new Date();
-          const given =
-            tx
-              .select({ n: count() })
-              .from(karmaVotes)
-              .where(
-                and(
-                  eq(karmaVotes.guildId, guildId),
-                  eq(karmaVotes.voterId, voterId),
-                  gt(karmaVotes.votedAt, new Date(now.getTime() - HOUR)),
-                ),
-              )
-              .get()?.n ?? 0;
+          const given = givenVotesStmt.get({ voterId, since: now.getTime() - HOUR })?.n ?? 0;
           if (given >= config.votesPerHour) return [];
           const recorded = tx
             .insert(karmaVotes)
@@ -184,12 +277,14 @@ export class Karma extends Context.Service<
         reacted: (channelId, messageId, voterId, emoji) =>
           Effect.gen(function* () {
             const config = (yield* settings.get).karma;
-            if (!config || config.blocklist.includes(voterId)) return;
+            if (!config) return;
+            const compiled = compileKarmaConfig(config);
+            if (compiled.blocklist.has(voterId)) return;
             const key = reactionKey(emoji);
-            const value = !key ? 0 : keysOf(config.upvotes).has(key) ? 1 : keysOf(config.downvotes).has(key) ? -1 : 0;
+            const value = !key ? 0 : compiled.upvotes.has(key) ? 1 : compiled.downvotes.has(key) ? -1 : 0;
             if (value === 0 || voted(messageId, voterId)) return;
             const author = yield* guild.author(channelId, messageId);
-            if (!author || author.bot || author.id === voterId || config.blocklist.includes(author.id)) return;
+            if (!author || author.bot || author.id === voterId || compiled.blocklist.has(author.id)) return;
             yield* lock.withPermits(1)(
               Effect.forEach(vote(config, messageId, voterId, author.id, value), (change) =>
                 applyRules(config.rules, change),
@@ -197,67 +292,83 @@ export class Karma extends Context.Service<
             );
           }),
 
-        of: (userId) =>
-          Effect.sync(
-            () =>
-              db
-                .select({ value: karma.value })
-                .from(karma)
-                .where(and(eq(karma.guildId, guildId), eq(karma.userId, userId)))
-                .get()?.value ?? 0,
-          ),
+        of: (userId) => Effect.sync(() => ofStmt.get({ userId })?.value ?? 0),
 
-        top: (limit) =>
-          Effect.sync(() =>
-            db
-              .select({ userId: karma.userId, value: karma.value })
-              .from(karma)
-              .where(and(eq(karma.guildId, guildId), ne(karma.value, 0)))
-              .orderBy(desc(karma.value))
-              .limit(limit)
-              .all(),
-          ),
+        top: (limit) => Effect.sync(() => topStmt.all({ limit })),
 
         ranked: ({ limit, userIds }) =>
           Effect.sync(() => {
-            if (userIds?.length === 0) return [];
-            const board = db
-              .select({
-                userId: karma.userId,
-                value: karma.value,
-                rank: sql<number>`rank() over (order by ${karma.value} desc)`.as("rank"),
-              })
-              .from(karma)
-              .where(and(eq(karma.guildId, guildId), ne(karma.value, 0)))
-              .as("board");
-            const query = db
-              .select()
-              .from(board)
-              .where(userIds ? inArray(board.userId, [...userIds]) : undefined)
-              .orderBy(asc(board.rank), asc(board.userId))
-              .$dynamic();
-            return (limit === undefined ? query : query.limit(limit)).all();
+            if (userIds?.length === 0 || limit === 0) return [];
+            if (!userIds) {
+              const rows = limit === undefined ? rankedAllStmt.all() : rankedTopStmt.all({ limit });
+              let rank = 1;
+              return rows.map((row, i) => {
+                if (i > 0 && row.value !== rows[i - 1]!.value) rank = i + 1;
+                return { userId: row.userId, value: row.value, rank };
+              });
+            }
+            if (userIds.length === 1) {
+              const userId = userIds[0]!;
+              const row = ofStmt.get({ userId });
+              if (!row || row.value === 0) return [];
+              return [{ userId, value: row.value, rank: 1 + countAbove(row.value) }];
+            }
+            const seen = new Set<string>();
+            const rows: { userId: string; value: number }[] = [];
+            for (const userId of userIds) {
+              if (seen.has(userId)) continue;
+              seen.add(userId);
+              const row = ofStmt.get({ userId });
+              if (row && row.value !== 0) rows.push({ userId, value: row.value });
+            }
+            if (rows.length === 0) return [];
+            rows.sort((a, b) => b.value - a.value || (a.userId < b.userId ? -1 : a.userId > b.userId ? 1 : 0));
+            const kept = limit !== undefined && limit >= 0 ? rows.slice(0, limit) : rows;
+            // Telescope counts across descending distinct values so the covering
+            // index is scanned at most once instead of once per matched member.
+            let prevVal: number | undefined;
+            let above = 0;
+            return kept.map((row) => {
+              if (prevVal === undefined) {
+                above = countAbove(row.value);
+                prevVal = row.value;
+              } else if (row.value !== prevVal) {
+                const stmt = row.value < 0 && prevVal >= 0 ? countBetweenNe0Stmt : countBetweenStmt;
+                above += stmt.get({ lo: row.value, hi: prevVal })?.n ?? 0;
+                prevVal = row.value;
+              }
+              return { userId: row.userId, value: row.value, rank: 1 + above };
+            });
           }),
 
         recentVotes: (voterId) =>
           Effect.sync(() =>
-            db
-              .select({ votedAt: karmaVotes.votedAt })
-              .from(karmaVotes)
-              .where(
-                and(
-                  eq(karmaVotes.guildId, guildId),
-                  eq(karmaVotes.voterId, voterId),
-                  gt(karmaVotes.votedAt, new Date(Date.now() - HOUR)),
-                ),
-              )
-              .orderBy(asc(karmaVotes.votedAt))
-              .all()
-              .map((row) => row.votedAt),
+            recentVotesStmt.all({ voterId, since: Date.now() - HOUR }).map((row) => row.votedAt),
           ),
       };
     }),
   );
+}
+
+interface CompiledKarmaConfig {
+  readonly upvotes: ReadonlySet<string>;
+  readonly downvotes: ReadonlySet<string>;
+  readonly blocklist: ReadonlySet<string>;
+}
+
+const compiledKarmaConfigs = new WeakMap<KarmaConfig, CompiledKarmaConfig>();
+
+function compileKarmaConfig(config: KarmaConfig): CompiledKarmaConfig {
+  let compiled = compiledKarmaConfigs.get(config);
+  if (!compiled) {
+    compiled = {
+      upvotes: keysOf(config.upvotes),
+      downvotes: keysOf(config.downvotes),
+      blocklist: new Set(config.blocklist),
+    };
+    compiledKarmaConfigs.set(config, compiled);
+  }
+  return compiled;
 }
 
 /** The keys of the emoji in a list from the settings. */

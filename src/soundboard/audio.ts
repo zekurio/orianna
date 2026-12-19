@@ -19,6 +19,9 @@ const TIMEOUT = Duration.minutes(5);
 const SAMPLES_PER_MS = 8;
 /** Quieter than this at its loudest, a part of a file is silence, not a sound. */
 const SILENT = 100;
+/** Bounded bin count for streaming peak analysis (16 KiB fixed, regardless of clip length). */
+const PEAK_BINS = 8192;
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
 /**
  * Builds the ffmpeg audio filter chain from the member's edit options.
@@ -122,17 +125,23 @@ const makeAudio = Effect.gen(function* () {
 
   /**
    * Runs `ffmpeg` or `ffprobe` and collects what it writes and its exit code.
-   * A run that takes too long is killed rather than left to hang.
+   * When `onStdout` is given, stdout chunks are streamed to it instead of
+   * buffered. A run that takes too long is killed rather than left to hang.
    */
-  function run(command: string, args: string[]) {
+  function run(command: string, args: string[], onStdout?: (chunk: Uint8Array) => void) {
     return Effect.gen(function* () {
       const proc = yield* ChildProcess.make(command, args).pipe(
         Effect.mapError(
           (err) => new FfmpegError({ message: `couldn't run ${command}: ${err.message}`, kind: "setup" }),
         ),
       );
+      const readStdout = onStdout
+        ? Stream.runForEach(proc.stdout, (chunk) => Effect.sync(() => onStdout(chunk))).pipe(
+            Effect.as(new Uint8Array(0)),
+          )
+        : Stream.mkUint8Array(proc.stdout);
       const [stdout, stderr, code] = yield* Effect.all(
-        [Stream.mkUint8Array(proc.stdout), Stream.mkString(Stream.decodeText(proc.stderr)), proc.exitCode],
+        [readStdout, Stream.mkString(Stream.decodeText(proc.stderr)), proc.exitCode],
         { concurrency: "unbounded" },
       ).pipe(Effect.mapError((err) => new FfmpegError({ message: err.message, kind: "file" })));
       return { stdout, stderr, code };
@@ -217,65 +226,67 @@ const makeAudio = Effect.gen(function* () {
 
         // `-ss` and `-to` come before `-i` so ffmpeg seeks instead of decoding
         // all the way there; `-t` comes after as a hard cap when `maxSeconds > 0`.
+        // One filter_complex pass writes the Opus WebM and streams 8 kHz s16le
+        // PCM to stdout simultaneously so duration, silence and peaks need no
+        // second decode pass or full-clip PCM buffer.
         const out = path.join(dir, "out.webm");
-        const encoded = yield* run("ffmpeg", [
-          "-hide_banner",
-          "-nostdin",
-          "-v",
-          "error",
-          "-ss",
-          `${trim.startMs / 1000}`,
-          ...(trim.endMs === null ? [] : ["-to", `${trim.endMs / 1000}`]),
-          "-i",
-          input,
-          "-map",
-          "0:a:0",
-          "-vn",
-          "-sn",
-          "-dn",
-          "-af",
-          buildFilter(trim, estimatedMs),
-          ...(trim.maxSeconds > 0 ? ["-t", `${trim.maxSeconds}`] : []),
-          "-ac",
-          "1",
-          "-ar",
-          "48000",
-          "-c:a",
-          "libopus",
-          "-b:a",
-          "96k",
-          "-f",
-          "webm",
-          out,
-        ]);
+        const maxDuration = trim.maxSeconds > 0 ? ["-t", `${trim.maxSeconds}`] : [];
+        const analyzer = new PcmAnalyzer();
+        const encoded = yield* run(
+          "ffmpeg",
+          [
+            "-hide_banner",
+            "-nostdin",
+            "-v",
+            "error",
+            "-ss",
+            `${trim.startMs / 1000}`,
+            ...(trim.endMs === null ? [] : ["-to", `${trim.endMs / 1000}`]),
+            "-i",
+            input,
+            "-filter_complex",
+            `[0:a:0]${buildFilter(trim, estimatedMs)},asplit=2[enc][ana]`,
+            "-map",
+            "[enc]",
+            "-vn",
+            "-sn",
+            "-dn",
+            ...maxDuration,
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "96k",
+            "-f",
+            "webm",
+            out,
+            "-map",
+            "[ana]",
+            "-vn",
+            "-sn",
+            "-dn",
+            ...maxDuration,
+            "-ac",
+            "1",
+            "-ar",
+            "8000",
+            "-f",
+            "s16le",
+            "pipe:1",
+          ],
+          (chunk) => analyzer.push(chunk),
+        );
         if (encoded.code !== 0) return yield* unreadable(encoded.stderr, encoded.code);
+        if (analyzer.samples === 0 || analyzer.loudest < SILENT) return yield* refuse(SILENT_PART);
+
         const audio = yield* fs.readFile(out).pipe(Effect.orDie);
-
-        // Decoding to raw samples gives the length and the shape in one go.
-        const decoded = yield* run("ffmpeg", [
-          "-v",
-          "error",
-          "-i",
-          out,
-          "-f",
-          "s16le",
-          "-ac",
-          "1",
-          "-ar",
-          "8000",
-          "pipe:1",
-        ]);
-        const samples = samplesOf(decoded.stdout);
-        const loudest = samples.reduce((max, sample) => Math.max(max, Math.abs(sample)), 0);
-        // A part silent throughout encodes to a WebM with no frames, which
-        // ffmpeg won't open again: that is silence just the same.
-        if (samples.length === 0 || loudest < SILENT) return yield* refuse(SILENT_PART);
-        if (decoded.code !== 0) return yield* unreadable(decoded.stderr, decoded.code);
-
-        const durationMs = Math.round(samples.length / SAMPLES_PER_MS);
+        const durationMs = Math.round(analyzer.samples / SAMPLES_PER_MS);
         const cut = trim.maxSeconds > 0 && requestedMs > maxMs && durationMs >= maxMs - 100;
 
-        return { audio, durationMs, peaks: peaksOf(samples), cut };
+        return { audio, durationMs, peaks: analyzer.peaks(), cut };
       }).pipe(
         Effect.scoped,
         Effect.catchTag("FfmpegError", explain),
@@ -394,23 +405,89 @@ function probeInfo(json: Uint8Array): { audio: boolean; durationMs: number | nul
   }
 }
 
-/** Reads 16-bit little-endian samples out of what ffmpeg wrote. */
-function samplesOf(bytes: Uint8Array): Int16Array {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const samples = new Int16Array(Math.floor(bytes.byteLength / 2));
-  for (let i = 0; i < samples.length; i++) samples[i] = view.getInt16(i * 2, true);
-  return samples;
-}
+/**
+ * Computes sample count, peak amplitude and waveform peaks from streamed 16-bit
+ * little-endian PCM chunks without retaining the raw PCM buffer. Uses a fixed
+ * hierarchical max-bin buffer so memory stays O(1) even for uncapped clips.
+ */
+class PcmAnalyzer {
+  private readonly bins = new Uint16Array(PEAK_BINS);
+  private binCount = 0;
+  private binSize = 1;
+  private binMax = 0;
+  private binFill = 0;
+  private hasCarry = false;
+  private carry = 0;
+  samples = 0;
+  loudest = 0;
 
-/** The loudest sample in each of `PEAKS` slices, from 0 to 100 of the loudest one. */
-function peaksOf(samples: Int16Array): number[] {
-  const slices = Array.from({ length: PEAKS }, (_, i) => {
-    const start = Math.floor((i * samples.length) / PEAKS);
-    const end = Math.min(samples.length, Math.floor(((i + 1) * samples.length) / PEAKS));
-    let loudest = 0;
-    for (let s = start; s < end; s++) loudest = Math.max(loudest, Math.abs(samples[s]!));
-    return loudest;
-  });
-  const loudest = Math.max(...slices);
-  return slices.map((slice) => Math.round((100 * slice) / loudest));
+  private addSample(sample: number) {
+    const abs = sample < 0 ? -sample : sample;
+    this.samples++;
+    if (abs > this.loudest) this.loudest = abs;
+    if (abs > this.binMax) this.binMax = abs;
+    if (++this.binFill === this.binSize) {
+      if (this.binCount === PEAK_BINS) {
+        const half = PEAK_BINS >> 1;
+        for (let i = 0; i < half; i++) {
+          const a = this.bins[i << 1]!;
+          const b = this.bins[(i << 1) | 1]!;
+          this.bins[i] = a >= b ? a : b;
+        }
+        this.binCount = half;
+        this.binSize *= 2;
+        return;
+      }
+      this.bins[this.binCount++] = this.binMax;
+      this.binMax = 0;
+      this.binFill = 0;
+    }
+  }
+
+  push(chunk: Uint8Array) {
+    const len = chunk.byteLength;
+    if (len === 0) return;
+    let offset = 0;
+    if (this.hasCarry) {
+      this.hasCarry = false;
+      this.addSample(((this.carry | (chunk[0]! << 8)) << 16) >> 16);
+      offset = 1;
+    }
+    const remaining = len - offset;
+    const count = remaining >> 1;
+    if (count > 0) {
+      if (IS_LITTLE_ENDIAN && ((chunk.byteOffset + offset) & 1) === 0) {
+        const view = new Int16Array(chunk.buffer, chunk.byteOffset + offset, count);
+        for (let i = 0; i < count; i++) this.addSample(view[i]!);
+      } else {
+        for (let i = 0, p = offset; i < count; i++, p += 2) {
+          this.addSample(((chunk[p]! | (chunk[p + 1]! << 8)) << 16) >> 16);
+        }
+      }
+    }
+    if ((remaining & 1) === 1) {
+      this.carry = chunk[len - 1]!;
+      this.hasCarry = true;
+    }
+  }
+
+  /** The loudest sample in each of `PEAKS` slices, from 0 to 100 of the loudest one. */
+  peaks(): number[] {
+    if (this.samples === 0 || this.loudest === 0) return Array.from({ length: PEAKS }, () => 0);
+    const totalBins = this.binCount + (this.binFill > 0 ? 1 : 0);
+    const slices = new Array<number>(PEAKS);
+    let maxSlice = 0;
+    for (let i = 0; i < PEAKS; i++) {
+      const start = Math.floor((i * totalBins) / PEAKS);
+      const end = Math.min(totalBins, Math.floor(((i + 1) * totalBins) / PEAKS));
+      let loudest = 0;
+      for (let b = start; b < end; b++) {
+        const val = b < this.binCount ? this.bins[b]! : this.binMax;
+        if (val > loudest) loudest = val;
+      }
+      slices[i] = loudest;
+      if (loudest > maxSlice) maxSlice = loudest;
+    }
+    return slices.map((slice) => Math.round((100 * slice) / maxSlice));
+  }
 }
