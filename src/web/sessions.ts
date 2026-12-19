@@ -7,7 +7,7 @@ import { webSessions } from "../db/schema.ts";
 export const SESSION_COOKIE = "orianna_session";
 /** How long a member stays signed in. */
 export const SESSION_TTL = Duration.days(30);
-/** Max valid sessions kept in memory to skip SQLite reads on repeated calls. */
+/** Max valid sessions kept in memory to skip hashing and SQLite on repeated calls. */
 const CACHE_MAX = 512;
 
 interface CachedSession {
@@ -47,11 +47,12 @@ export class Sessions extends Context.Service<
         .prepare();
       const deleteSession = db.delete(webSessions).where(eq(webSessions.tokenHash, sql.placeholder("tokenHash"))).prepare();
 
-      // Bounded LRU keyed by hashed token; only valid sessions are stored.
+      // Bounded LRU keyed by the raw token, so a hit skips SHA-256 too. Only
+      // valid sessions go in, and SQLite only ever sees the hash.
       const cache = new Map<string, CachedSession>();
-      const remember = (tokenHash: string, userId: string, expiresAt: number) => {
-        cache.delete(tokenHash);
-        cache.set(tokenHash, { userId, expiresAt });
+      const remember = (token: string, userId: string, expiresAt: number) => {
+        cache.delete(token);
+        cache.set(token, { userId, expiresAt });
         if (cache.size > CACHE_MAX) {
           const oldest = cache.keys().next().value;
           if (oldest !== undefined) cache.delete(oldest);
@@ -76,35 +77,31 @@ export class Sessions extends Context.Service<
               createdAt: new Date(now),
               expiresAt: new Date(expiresAt),
             });
-            remember(tokenHash, userId, expiresAt);
+            remember(token, userId, expiresAt);
             return token;
           }),
         find: (token) =>
           Effect.gen(function* () {
             const now = yield* Clock.currentTimeMillis;
-            const tokenHash = hash(token);
-            const cached = cache.get(tokenHash);
+            const cached = cache.get(token);
             if (cached !== undefined) {
-              if (cached.expiresAt > now) {
-                cache.delete(tokenHash);
-                cache.set(tokenHash, cached);
-                return cached.userId;
-              }
-              cache.delete(tokenHash);
-              return undefined;
+              cache.delete(token);
+              if (cached.expiresAt <= now) return undefined;
+              cache.set(token, cached);
+              return cached.userId;
             }
+            const tokenHash = hash(token);
             const row = selectSession.get({ tokenHash });
             if (!row) return undefined;
             const expiresAt = row.expiresAt.getTime();
             if (expiresAt <= now) return undefined;
-            remember(tokenHash, row.userId, expiresAt);
+            remember(token, row.userId, expiresAt);
             return row.userId;
           }),
         remove: (token) =>
           Effect.sync(() => {
-            const tokenHash = hash(token);
-            cache.delete(tokenHash);
-            deleteSession.run({ tokenHash });
+            cache.delete(token);
+            deleteSession.run({ tokenHash: hash(token) });
           }),
       };
     }),
