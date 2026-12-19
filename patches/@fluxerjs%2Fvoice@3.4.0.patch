@@ -1,8 +1,202 @@
+diff --git a/dist/index.d.mts b/dist/index.d.mts
+index 869db08263cf260061a711dc6e80d4c2f162514e..3fc8353c74ab4ed990c393d85dc34215c38009b0 100644
+--- a/dist/index.d.mts
++++ b/dist/index.d.mts
+@@ -54,7 +54,7 @@ declare class VoiceConnection extends EventEmitter {
+      * You can also pass a Node.js Readable stream. Demuxes with prism-media WebmDemuxer; no FFmpeg;
+      * input must be WebM with Opus.
+      */
+-    play(urlOrStream: string | NodeJS.ReadableStream): Promise<void>;
++    play(urlOrStream: string | Uint8Array | NodeJS.ReadableStream): Promise<void>;
+     private sendAudioFrame;
+     /** Stop playback and clear the queue. */
+     stop(): void;
+@@ -235,7 +235,7 @@ declare class LiveKitRtcConnection extends EventEmitter {
+      * @param urlOrStream - WebM/Opus HTTP(S) URL, `file://` URL, filesystem path, or ReadableStream
+      * @emits error - On fetch/read failure or decode errors
+      */
+-    play(urlOrStream: string | NodeJS.ReadableStream): Promise<void>;
++    play(urlOrStream: string | Uint8Array | NodeJS.ReadableStream): Promise<void>;
+     /**
+      * Stop video playback and unpublish the video track from the LiveKit room.
+      * Safe to call even when no video is playing.
+diff --git a/dist/index.d.ts b/dist/index.d.ts
+index 869db08263cf260061a711dc6e80d4c2f162514e..3fc8353c74ab4ed990c393d85dc34215c38009b0 100644
+--- a/dist/index.d.ts
++++ b/dist/index.d.ts
+@@ -54,7 +54,7 @@ declare class VoiceConnection extends EventEmitter {
+      * You can also pass a Node.js Readable stream. Demuxes with prism-media WebmDemuxer; no FFmpeg;
+      * input must be WebM with Opus.
+      */
+-    play(urlOrStream: string | NodeJS.ReadableStream): Promise<void>;
++    play(urlOrStream: string | Uint8Array | NodeJS.ReadableStream): Promise<void>;
+     private sendAudioFrame;
+     /** Stop playback and clear the queue. */
+     stop(): void;
+@@ -235,7 +235,7 @@ declare class LiveKitRtcConnection extends EventEmitter {
+      * @param urlOrStream - WebM/Opus HTTP(S) URL, `file://` URL, filesystem path, or ReadableStream
+      * @emits error - On fetch/read failure or decode errors
+      */
+-    play(urlOrStream: string | NodeJS.ReadableStream): Promise<void>;
++    play(urlOrStream: string | Uint8Array | NodeJS.ReadableStream): Promise<void>;
+     /**
+      * Stop video playback and unpublish the video track from the LiveKit room.
+      * Safe to call even when no video is playing.
 diff --git a/dist/index.js b/dist/index.js
-index 145a8787128daccc84ffc0c1d6dae4d16153f1c3..78b3f0a13a1e12628d49abab5430b57805ec0d09 100644
+index 145a8787128daccc84ffc0c1d6dae4d16153f1c3..24651317b44a0a16327c68f82c4964484204e6f2 100644
 --- a/dist/index.js
 +++ b/dist/index.js
-@@ -1307,6 +1307,9 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
+@@ -170,6 +170,9 @@ function buildAvcDecoderConfig(avcC) {
+   }
+ }
+ var FRAME_SAMPLES = 480;
++var OPUS_SILENCE_FRAME = new Uint8Array([248, 255, 254]);
++var EMPTY_BYTES = new Uint8Array(0);
++var PCM_INITIAL_CAPACITY = FRAME_SAMPLES * 16;
+ function floatToInt16(float32) {
+   const int16 = new Int16Array(float32.length);
+   for (let i = 0; i < float32.length; i++) {
+@@ -186,6 +189,21 @@ function floatToInt16(float32) {
+   }
+   return int16;
+ }
++function floatToInt16Into(float32, dst, dstOffset) {
++  for (let i = 0; i < float32.length; i++) {
++    let s = float32[i];
++    if (!Number.isFinite(s)) {
++      dst[dstOffset + i] = 0;
++      continue;
++    }
++    if (s < -1) s = -1;
++    else if (s > 1) s = 1;
++    const scale = s < 0 ? 32768 : 32767;
++    const dither = (Math.random() + Math.random() - 1) * 0.5;
++    const scaled = Math.round(s * scale + dither);
++    dst[dstOffset + i] = scaled < -32768 ? -32768 : scaled > 32767 ? 32767 : scaled;
++  }
++}
+ function applyVolumeToInt16(samples, volumePercent) {
+   const vol = (volumePercent ?? 100) / 100;
+   if (vol === 1) return samples;
+@@ -195,6 +213,18 @@ function applyVolumeToInt16(samples, volumePercent) {
+   }
+   return out;
+ }
++function writeFrameWithVolume(src, offset, count, dst, volumePercent) {
++  const vol = (volumePercent ?? 100) / 100;
++  if (vol === 1) {
++    for (let i = 0; i < count; i++) dst[i] = src[offset + i];
++  } else {
++    for (let i = 0; i < count; i++) {
++      const scaled = Math.round(src[offset + i] * vol);
++      dst[i] = scaled < -32768 ? -32768 : scaled > 32767 ? 32767 : scaled;
++    }
++  }
++  if (count < dst.length) dst.fill(0, count);
++}
+ var VOICE_DEBUG = process.env.VOICE_DEBUG === "1" || process.env.VOICE_DEBUG === "true";
+ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
+   client;
+@@ -210,8 +240,13 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
+   videoSource = null;
+   videoTrack = null;
+   currentStream = null;
++  _currentInputStream = null;
+   currentVideoStream = null;
+   _videoCleanup = null;
++  _opusDecoder = null;
++  _opusDecoderReady = null;
++  _opusDecoderLoaded = false;
++  _opusDecoderDirty = false;
+   lastServerEndpoint = null;
+   lastServerToken = null;
+   _disconnectEmitted = false;
+@@ -402,6 +437,13 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
+       this.room = room;
+       room.on(import_rtc_node.RoomEvent.Disconnected, () => {
+         this.debug("Room disconnected");
++        this._audioGeneration = (this._audioGeneration ?? 0) + 1;
++        this._playing = false;
++        if (this.currentStream?.destroy) this.currentStream.destroy();
++        this.currentStream = null;
++        if (this._currentInputStream?.destroy) this._currentInputStream.destroy();
++        this._currentInputStream = null;
++        this._freeOpusDecoder();
+         this.lastServerEndpoint = null;
+         this.lastServerToken = null;
+         setImmediate(() => this.emit("serverLeave"));
+@@ -1296,17 +1338,78 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
+     };
+     runFFmpeg().catch((e) => this.audioDebug("ffmpeg error", { error: String(e) }));
+   }
++  async _acquireOpusDecoder(retried = false) {
++    if (this._destroyed) return null;
++    if (!this._opusDecoder) {
++      const decoder = new import_opus_decoder.OpusDecoder({ sampleRate: SAMPLE_RATE, channels: CHANNELS });
++      this._opusDecoder = decoder;
++      this._opusDecoderLoaded = false;
++      this._opusDecoderDirty = false;
++      this._opusDecoderReady = decoder.ready.then(
++        () => {
++          if (this._opusDecoder === decoder) {
++            this._opusDecoderLoaded = true;
++          } else {
++            try {
++              decoder.free();
++            } catch {
++            }
++          }
++        },
++        (err) => {
++          if (this._opusDecoder === decoder) {
++            this._opusDecoder = null;
++            this._opusDecoderReady = null;
++            this._opusDecoderLoaded = false;
++            this._opusDecoderDirty = false;
++          }
++          throw err;
++        }
++      );
++    }
++    const decoder = this._opusDecoder;
++    await this._opusDecoderReady;
++    if (this._destroyed || this._opusDecoder !== decoder) return null;
++    if (this._opusDecoderDirty) {
++      try {
++        decoder.decodeFrame(OPUS_SILENCE_FRAME);
++        this._opusDecoderDirty = false;
++      } catch {
++        this._freeOpusDecoder();
++        if (!retried) return this._acquireOpusDecoder(true);
++        return null;
++      }
++    }
++    return decoder;
++  }
++  _freeOpusDecoder() {
++    const decoder = this._opusDecoder;
++    const loaded = this._opusDecoderLoaded;
++    this._opusDecoder = null;
++    this._opusDecoderReady = null;
++    this._opusDecoderLoaded = false;
++    this._opusDecoderDirty = false;
++    if (decoder && loaded) {
++      try {
++        decoder.free();
++      } catch {
++      }
++    }
++  }
+   /**
+    * Play audio from a WebM/Opus source. Publishes to the LiveKit room as an audio track.
+    *
+    * When `urlOrStream` is a string: `http(s)://` is fetched; `file://` or any other string is read
+-   * from the local filesystem (path). Otherwise pass a Node.js ReadableStream.
++   * from the local filesystem (path). Pass a `Uint8Array` to play directly from memory, or a Node.js ReadableStream.
+    *
+-   * @param urlOrStream - WebM/Opus HTTP(S) URL, `file://` URL, filesystem path, or ReadableStream
++   * @param urlOrStream - WebM/Opus HTTP(S) URL, `file://` URL, filesystem path, Uint8Array, or ReadableStream
+    * @emits error - On fetch/read failure or decode errors
     */
    async play(urlOrStream) {
      this.stop();
@@ -12,42 +206,155 @@ index 145a8787128daccc84ffc0c1d6dae4d16153f1c3..78b3f0a13a1e12628d49abab5430b578
      if (!this.room?.isConnected) {
        this.emit("error", new Error("LiveKit: not connected"));
        return;
-@@ -1348,11 +1351,16 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
+@@ -1338,43 +1441,90 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
+         this.emit("error", err);
+         return;
+       }
++    } else if (urlOrStream instanceof Uint8Array) {
++      inputStream = import_node_stream.Readable.from(
++        [Buffer.from(urlOrStream.buffer, urlOrStream.byteOffset, urlOrStream.byteLength)],
++        { objectMode: false }
++      );
+     } else {
+       inputStream = urlOrStream;
+     }
++    if (superseded()) {
++      inputStream?.destroy?.();
++      return;
++    }
+     const source = new import_rtc_node.AudioSource(SAMPLE_RATE, CHANNELS);
+     this.audioSource = source;
+     const track = import_rtc_node.LocalAudioTrack.createAudioTrack("audio", source);
+     this.audioTrack = track;
      const options = new import_rtc_node.TrackPublishOptions();
      options.source = import_rtc_node.TrackSource.SOURCE_MICROPHONE;
-     await this.room.localParticipant.publishTrack(track, options);
+-    await this.room.localParticipant.publishTrack(track, options);
++    try {
++      await this.room.localParticipant.publishTrack(track, options);
++    } catch (e) {
++      inputStream?.destroy?.();
++      throw e;
++    }
 +    if (superseded()) {
-+      inputStream.destroy?.();
++      inputStream?.destroy?.();
++      return;
++    }
++    let decoder;
++    try {
++      decoder = await this._acquireOpusDecoder();
++    } catch (e) {
++      inputStream?.destroy?.();
++      throw e;
++    }
++    if (superseded() || !decoder) {
++      inputStream?.destroy?.();
 +      return;
 +    }
      const demuxer = new import_prism_media.opus.WebmDemuxer();
-     inputStream.pipe(demuxer);
+-    inputStream.pipe(demuxer);
      this.currentStream = demuxer;
-     const decoder = new import_opus_decoder.OpusDecoder({ sampleRate: SAMPLE_RATE, channels: CHANNELS });
-     await decoder.ready;
-+    if (superseded()) return;
+-    const decoder = new import_opus_decoder.OpusDecoder({ sampleRate: SAMPLE_RATE, channels: CHANNELS });
+-    await decoder.ready;
++    this._currentInputStream = inputStream;
      this._playing = true;
-     let sampleBuffer = new Int16Array(0);
-     let opusBuffer = new Uint8Array(0);
-@@ -1368,7 +1376,7 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
-         newBuffer.set(sampleBuffer);
-         newBuffer.set(int16, sampleBuffer.length);
-         sampleBuffer = newBuffer;
+-    let sampleBuffer = new Int16Array(0);
+-    let opusBuffer = new Uint8Array(0);
+-    let _streamEnded = false;
++    let pcmBuf = new Int16Array(PCM_INITIAL_CAPACITY);
++    let pcmStart = 0;
++    let pcmEnd = 0;
++    const frameOut = new Int16Array(FRAME_SAMPLES);
++    const audioFrame = new import_rtc_node.AudioFrame(frameOut, SAMPLE_RATE, CHANNELS, FRAME_SAMPLES);
++    let opusBuffer = EMPTY_BYTES;
+     let framesCaptured = 0;
+     const processOneOpusFrame = async (frame) => {
+-      if (frame.length < 2) return;
++      if (frame.length < 2 || !this._playing || superseded() || !source || this._opusDecoder !== decoder) return;
+       try {
++        this._opusDecoderDirty = true;
+         const result = decoder.decodeFrame(frame);
+-        if (!result?.channelData?.[0]?.length) return;
+-        const int16 = floatToInt16(result.channelData[0]);
+-        const newBuffer = new Int16Array(sampleBuffer.length + int16.length);
+-        newBuffer.set(sampleBuffer);
+-        newBuffer.set(int16, sampleBuffer.length);
+-        sampleBuffer = newBuffer;
 -        while (sampleBuffer.length >= FRAME_SAMPLES && this._playing && source) {
-+        while (sampleBuffer.length >= FRAME_SAMPLES && this._playing && !superseded() && source) {
-           const rawSamples = sampleBuffer.subarray(0, FRAME_SAMPLES);
-           sampleBuffer = sampleBuffer.subarray(FRAME_SAMPLES).slice();
-           const outSamples = applyVolumeToInt16(rawSamples, this._volume);
-@@ -1389,14 +1397,14 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
-     const drainOpusQueue = async () => {
-       if (processing || opusFrameQueue.length === 0) return;
-       processing = true;
--      while (opusFrameQueue.length > 0 && this._playing && source) {
-+      while (opusFrameQueue.length > 0 && this._playing && !superseded() && source) {
-         const frame = opusFrameQueue.shift();
-         await processOneOpusFrame(frame);
+-          const rawSamples = sampleBuffer.subarray(0, FRAME_SAMPLES);
+-          sampleBuffer = sampleBuffer.subarray(FRAME_SAMPLES).slice();
+-          const outSamples = applyVolumeToInt16(rawSamples, this._volume);
+-          const audioFrame = new import_rtc_node.AudioFrame(outSamples, SAMPLE_RATE, CHANNELS, FRAME_SAMPLES);
++        const channelData = result?.channelData?.[0];
++        if (!channelData?.length) return;
++        const n = channelData.length;
++        const pending = pcmEnd - pcmStart;
++        if (pcmEnd + n > pcmBuf.length) {
++          if (pending + n <= pcmBuf.length) {
++            if (pending > 0) pcmBuf.copyWithin(0, pcmStart, pcmEnd);
++            pcmStart = 0;
++            pcmEnd = pending;
++          } else {
++            const grown = new Int16Array(Math.max(pcmBuf.length * 2, pending + n));
++            if (pending > 0) grown.set(pcmBuf.subarray(pcmStart, pcmEnd), 0);
++            pcmBuf = grown;
++            pcmStart = 0;
++            pcmEnd = pending;
++          }
++        }
++        floatToInt16Into(channelData, pcmBuf, pcmEnd);
++        pcmEnd += n;
++        while (pcmEnd - pcmStart >= FRAME_SAMPLES && this._playing && !superseded() && source) {
++          writeFrameWithVolume(pcmBuf, pcmStart, FRAME_SAMPLES, frameOut, this._volume);
++          pcmStart += FRAME_SAMPLES;
++          if (pcmStart === pcmEnd) {
++            pcmStart = 0;
++            pcmEnd = 0;
++          }
+           if (source.queuedDuration > 500) {
+             await source.waitForPlayout();
++            if (!this._playing || superseded() || !source) return;
+           }
+           await source.captureFrame(audioFrame);
+           framesCaptured++;
+@@ -1384,75 +1534,113 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
        }
-       processing = false;
+     };
+     let firstChunk = true;
+-    let processing = false;
+     const opusFrameQueue = [];
+-    const drainOpusQueue = async () => {
+-      if (processing || opusFrameQueue.length === 0) return;
+-      processing = true;
+-      while (opusFrameQueue.length > 0 && this._playing && source) {
+-        const frame = opusFrameQueue.shift();
+-        await processOneOpusFrame(frame);
+-      }
+-      processing = false;
++    let opusQueueHead = 0;
++    let drainPromise = null;
++    const drainOpusQueue = () => {
++      if (drainPromise) return drainPromise;
++      if (opusQueueHead >= opusFrameQueue.length) return Promise.resolve();
++      drainPromise = (async () => {
++        try {
++          while (opusQueueHead < opusFrameQueue.length && this._playing && !superseded() && source) {
++            const frame = opusFrameQueue[opusQueueHead];
++            opusFrameQueue[opusQueueHead] = void 0;
++            opusQueueHead++;
++            if (opusQueueHead === opusFrameQueue.length) {
++              opusFrameQueue.length = 0;
++              opusQueueHead = 0;
++            } else if (opusQueueHead >= 64 && opusQueueHead * 2 >= opusFrameQueue.length) {
++              opusFrameQueue.splice(0, opusQueueHead);
++              opusQueueHead = 0;
++            }
++            await processOneOpusFrame(frame);
++          }
++        } finally {
++          drainPromise = null;
++        }
++      })();
++      return drainPromise;
      };
      demuxer.on("data", (chunk) => {
 -      if (!this._playing) return;
@@ -55,46 +362,116 @@ index 145a8787128daccc84ffc0c1d6dae4d16153f1c3..78b3f0a13a1e12628d49abab5430b578
        if (firstChunk) {
          this.audioDebug("first audio chunk received", { size: chunk.length });
          firstChunk = false;
-@@ -1414,6 +1422,7 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
+       }
+-      opusBuffer = concatUint8Arrays(opusBuffer, new Uint8Array(chunk));
+-      while (opusBuffer.length > 0) {
+-        const parsed = parseOpusPacketBoundaries(opusBuffer);
+-        if (!parsed) break;
+-        opusBuffer = opusBuffer.slice(parsed.consumed);
+-        for (const frame of parsed.frames) {
+-          opusFrameQueue.push(frame);
++      const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
++      if (opusBuffer.length === 0 && bytes.length >= 2) {
++        opusFrameQueue.push(bytes);
++      } else {
++        opusBuffer = concatUint8Arrays(opusBuffer, bytes);
++        if (opusBuffer.length >= 2) {
++          opusFrameQueue.push(opusBuffer);
++          opusBuffer = EMPTY_BYTES;
+         }
+       }
+       drainOpusQueue().catch((e) => this.audioDebug("drainOpusQueue error", { error: String(e) }));
      });
      demuxer.on("error", (err) => {
        this.audioDebug("demuxer error", { error: err.message });
++      inputStream?.destroy?.();
 +      if (superseded()) return;
        this._playing = false;
        this.currentStream = null;
++      this._currentInputStream = null;
        this.emit("error", err);
-@@ -1421,11 +1430,11 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
+     });
      demuxer.on("end", async () => {
-       _streamEnded = true;
+-      _streamEnded = true;
        this.audioDebug("stream ended", { framesCaptured });
 -      while ((processing || opusFrameQueue.length > 0) && this._playing && source && !source.closed) {
-+      while ((processing || opusFrameQueue.length > 0) && this._playing && !superseded() && source && !source.closed) {
-         await drainOpusQueue();
-         await new Promise((r) => setTimeout(r, 10));
-       }
+-        await drainOpusQueue();
+-        await new Promise((r) => setTimeout(r, 10));
+-      }
 -      while (sampleBuffer.length >= FRAME_SAMPLES && this._playing && source) {
-+      while (sampleBuffer.length >= FRAME_SAMPLES && this._playing && !superseded() && source) {
-         const rawSamples = sampleBuffer.subarray(0, FRAME_SAMPLES);
-         sampleBuffer = sampleBuffer.subarray(FRAME_SAMPLES).slice();
-         const outSamples = applyVolumeToInt16(rawSamples, this._volume);
-@@ -1433,7 +1442,7 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
-         await source.captureFrame(audioFrame);
-         framesCaptured++;
-       }
+-        const rawSamples = sampleBuffer.subarray(0, FRAME_SAMPLES);
+-        sampleBuffer = sampleBuffer.subarray(FRAME_SAMPLES).slice();
+-        const outSamples = applyVolumeToInt16(rawSamples, this._volume);
+-        const audioFrame = new import_rtc_node.AudioFrame(outSamples, SAMPLE_RATE, CHANNELS, FRAME_SAMPLES);
+-        await source.captureFrame(audioFrame);
+-        framesCaptured++;
+-      }
 -      if (sampleBuffer.length > 0 && this._playing && source) {
-+      if (sampleBuffer.length > 0 && this._playing && !superseded() && source) {
-         const padded = new Int16Array(FRAME_SAMPLES);
-         padded.set(sampleBuffer);
-         const outSamples = applyVolumeToInt16(padded, this._volume);
-@@ -1441,6 +1450,7 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
-         await source.captureFrame(audioFrame);
-         framesCaptured++;
+-        const padded = new Int16Array(FRAME_SAMPLES);
+-        padded.set(sampleBuffer);
+-        const outSamples = applyVolumeToInt16(padded, this._volume);
+-        const audioFrame = new import_rtc_node.AudioFrame(outSamples, SAMPLE_RATE, CHANNELS, FRAME_SAMPLES);
+-        await source.captureFrame(audioFrame);
+-        framesCaptured++;
++      try {
++        while ((drainPromise || opusQueueHead < opusFrameQueue.length) && this._playing && !superseded() && source && !source.closed) {
++          await (drainPromise ?? drainOpusQueue());
++        }
++        while (pcmEnd - pcmStart >= FRAME_SAMPLES && this._playing && !superseded() && source && !source.closed) {
++          writeFrameWithVolume(pcmBuf, pcmStart, FRAME_SAMPLES, frameOut, this._volume);
++          pcmStart += FRAME_SAMPLES;
++          if (pcmStart === pcmEnd) {
++            pcmStart = 0;
++            pcmEnd = 0;
++          }
++          await source.captureFrame(audioFrame);
++          framesCaptured++;
++        }
++        const remaining = pcmEnd - pcmStart;
++        if (remaining > 0 && this._playing && !superseded() && source && !source.closed) {
++          writeFrameWithVolume(pcmBuf, pcmStart, remaining, frameOut, this._volume);
++          pcmStart = 0;
++          pcmEnd = 0;
++          await source.captureFrame(audioFrame);
++          framesCaptured++;
++        }
++      } catch (err) {
++        if (!superseded() && VOICE_DEBUG) this.audioDebug("end flush error", { error: String(err) });
        }
 +      if (superseded()) return;
        this.audioDebug("playback complete", { framesCaptured });
        this._playing = false;
        this.currentStream = null;
-@@ -1488,6 +1498,7 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
+-      if (this.audioTrack) {
+-        await this.audioTrack.close();
++      this._currentInputStream = null;
++      if (this.audioTrack === track) {
+         this.audioTrack = null;
++        await track.close().catch(() => {
++        });
+       }
+-      if (this.audioSource) {
+-        await this.audioSource.close();
++      if (this.audioSource === source) {
+         this.audioSource = null;
++        await source.close().catch(() => {
++        });
+       }
+     });
++    inputStream.on?.("error", (err) => {
++      this.audioDebug("input stream error", { error: err.message });
++      demuxer.destroy();
++      if (superseded()) return;
++      this._playing = false;
++      this.currentStream = null;
++      this._currentInputStream = null;
++      this.emit("error", err);
++    });
++    inputStream.pipe(demuxer);
+   }
+   /**
+    * Stop video playback and unpublish the video track from the LiveKit room.
+@@ -1488,11 +1676,14 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
    }
    /** Stop playback and clear both audio and video tracks. */
    stop() {
@@ -102,11 +479,188 @@ index 145a8787128daccc84ffc0c1d6dae4d16153f1c3..78b3f0a13a1e12628d49abab5430b578
      this._playing = false;
      this.stopVideo();
      this.clearReceiveSubscriptions();
+     if (this.currentStream?.destroy) this.currentStream.destroy();
+     this.currentStream = null;
++    if (this._currentInputStream?.destroy) this._currentInputStream.destroy();
++    this._currentInputStream = null;
+     if (this.audioTrack) {
+       this.audioTrack.close().catch(() => {
+       });
+@@ -1508,6 +1699,7 @@ var LiveKitRtcConnection = class extends import_node_events.EventEmitter {
+   disconnect() {
+     this._destroyed = true;
+     this.stop();
++    this._freeOpusDecoder();
+     if (this.room) {
+       this.room.disconnect().catch(() => {
+       });
+@@ -1809,6 +2001,11 @@ var VoiceConnection = class extends import_node_events2.EventEmitter {
+         this.emit("error", err);
+         return;
+       }
++    } else if (urlOrStream instanceof Uint8Array) {
++      inputStream = import_node_stream2.Readable.from(
++        [Buffer.from(urlOrStream.buffer, urlOrStream.byteOffset, urlOrStream.byteLength)],
++        { objectMode: false }
++      );
+     } else {
+       inputStream = urlOrStream;
+     }
 diff --git a/dist/index.mjs b/dist/index.mjs
-index 3e6111ac2add647604114260ed7debde244ca014..c1ccc9eb2d032426f25423afc86e6a4dd37b3ffd 100644
+index 3e6111ac2add647604114260ed7debde244ca014..9d6e58f9afbdb234f3654a6059fb9b7f6c7442b5 100644
 --- a/dist/index.mjs
 +++ b/dist/index.mjs
-@@ -1277,6 +1277,9 @@ var LiveKitRtcConnection = class extends EventEmitter {
+@@ -140,6 +140,9 @@ function buildAvcDecoderConfig(avcC) {
+   }
+ }
+ var FRAME_SAMPLES = 480;
++var OPUS_SILENCE_FRAME = new Uint8Array([248, 255, 254]);
++var EMPTY_BYTES = new Uint8Array(0);
++var PCM_INITIAL_CAPACITY = FRAME_SAMPLES * 16;
+ function floatToInt16(float32) {
+   const int16 = new Int16Array(float32.length);
+   for (let i = 0; i < float32.length; i++) {
+@@ -156,6 +159,21 @@ function floatToInt16(float32) {
+   }
+   return int16;
+ }
++function floatToInt16Into(float32, dst, dstOffset) {
++  for (let i = 0; i < float32.length; i++) {
++    let s = float32[i];
++    if (!Number.isFinite(s)) {
++      dst[dstOffset + i] = 0;
++      continue;
++    }
++    if (s < -1) s = -1;
++    else if (s > 1) s = 1;
++    const scale = s < 0 ? 32768 : 32767;
++    const dither = (Math.random() + Math.random() - 1) * 0.5;
++    const scaled = Math.round(s * scale + dither);
++    dst[dstOffset + i] = scaled < -32768 ? -32768 : scaled > 32767 ? 32767 : scaled;
++  }
++}
+ function applyVolumeToInt16(samples, volumePercent) {
+   const vol = (volumePercent ?? 100) / 100;
+   if (vol === 1) return samples;
+@@ -165,6 +183,18 @@ function applyVolumeToInt16(samples, volumePercent) {
+   }
+   return out;
+ }
++function writeFrameWithVolume(src, offset, count, dst, volumePercent) {
++  const vol = (volumePercent ?? 100) / 100;
++  if (vol === 1) {
++    for (let i = 0; i < count; i++) dst[i] = src[offset + i];
++  } else {
++    for (let i = 0; i < count; i++) {
++      const scaled = Math.round(src[offset + i] * vol);
++      dst[i] = scaled < -32768 ? -32768 : scaled > 32767 ? 32767 : scaled;
++    }
++  }
++  if (count < dst.length) dst.fill(0, count);
++}
+ var VOICE_DEBUG = process.env.VOICE_DEBUG === "1" || process.env.VOICE_DEBUG === "true";
+ var LiveKitRtcConnection = class extends EventEmitter {
+   client;
+@@ -180,8 +210,13 @@ var LiveKitRtcConnection = class extends EventEmitter {
+   videoSource = null;
+   videoTrack = null;
+   currentStream = null;
++  _currentInputStream = null;
+   currentVideoStream = null;
+   _videoCleanup = null;
++  _opusDecoder = null;
++  _opusDecoderReady = null;
++  _opusDecoderLoaded = false;
++  _opusDecoderDirty = false;
+   lastServerEndpoint = null;
+   lastServerToken = null;
+   _disconnectEmitted = false;
+@@ -372,6 +407,13 @@ var LiveKitRtcConnection = class extends EventEmitter {
+       this.room = room;
+       room.on(RoomEvent.Disconnected, () => {
+         this.debug("Room disconnected");
++        this._audioGeneration = (this._audioGeneration ?? 0) + 1;
++        this._playing = false;
++        if (this.currentStream?.destroy) this.currentStream.destroy();
++        this.currentStream = null;
++        if (this._currentInputStream?.destroy) this._currentInputStream.destroy();
++        this._currentInputStream = null;
++        this._freeOpusDecoder();
+         this.lastServerEndpoint = null;
+         this.lastServerToken = null;
+         setImmediate(() => this.emit("serverLeave"));
+@@ -1266,17 +1308,78 @@ var LiveKitRtcConnection = class extends EventEmitter {
+     };
+     runFFmpeg().catch((e) => this.audioDebug("ffmpeg error", { error: String(e) }));
+   }
++  async _acquireOpusDecoder(retried = false) {
++    if (this._destroyed) return null;
++    if (!this._opusDecoder) {
++      const decoder = new OpusDecoder({ sampleRate: SAMPLE_RATE, channels: CHANNELS });
++      this._opusDecoder = decoder;
++      this._opusDecoderLoaded = false;
++      this._opusDecoderDirty = false;
++      this._opusDecoderReady = decoder.ready.then(
++        () => {
++          if (this._opusDecoder === decoder) {
++            this._opusDecoderLoaded = true;
++          } else {
++            try {
++              decoder.free();
++            } catch {
++            }
++          }
++        },
++        (err) => {
++          if (this._opusDecoder === decoder) {
++            this._opusDecoder = null;
++            this._opusDecoderReady = null;
++            this._opusDecoderLoaded = false;
++            this._opusDecoderDirty = false;
++          }
++          throw err;
++        }
++      );
++    }
++    const decoder = this._opusDecoder;
++    await this._opusDecoderReady;
++    if (this._destroyed || this._opusDecoder !== decoder) return null;
++    if (this._opusDecoderDirty) {
++      try {
++        decoder.decodeFrame(OPUS_SILENCE_FRAME);
++        this._opusDecoderDirty = false;
++      } catch {
++        this._freeOpusDecoder();
++        if (!retried) return this._acquireOpusDecoder(true);
++        return null;
++      }
++    }
++    return decoder;
++  }
++  _freeOpusDecoder() {
++    const decoder = this._opusDecoder;
++    const loaded = this._opusDecoderLoaded;
++    this._opusDecoder = null;
++    this._opusDecoderReady = null;
++    this._opusDecoderLoaded = false;
++    this._opusDecoderDirty = false;
++    if (decoder && loaded) {
++      try {
++        decoder.free();
++      } catch {
++      }
++    }
++  }
+   /**
+    * Play audio from a WebM/Opus source. Publishes to the LiveKit room as an audio track.
+    *
+    * When `urlOrStream` is a string: `http(s)://` is fetched; `file://` or any other string is read
+-   * from the local filesystem (path). Otherwise pass a Node.js ReadableStream.
++   * from the local filesystem (path). Pass a `Uint8Array` to play directly from memory, or a Node.js ReadableStream.
+    *
+-   * @param urlOrStream - WebM/Opus HTTP(S) URL, `file://` URL, filesystem path, or ReadableStream
++   * @param urlOrStream - WebM/Opus HTTP(S) URL, `file://` URL, filesystem path, Uint8Array, or ReadableStream
+    * @emits error - On fetch/read failure or decode errors
     */
    async play(urlOrStream) {
      this.stop();
@@ -116,42 +670,155 @@ index 3e6111ac2add647604114260ed7debde244ca014..c1ccc9eb2d032426f25423afc86e6a4d
      if (!this.room?.isConnected) {
        this.emit("error", new Error("LiveKit: not connected"));
        return;
-@@ -1318,11 +1321,16 @@ var LiveKitRtcConnection = class extends EventEmitter {
+@@ -1308,43 +1411,90 @@ var LiveKitRtcConnection = class extends EventEmitter {
+         this.emit("error", err);
+         return;
+       }
++    } else if (urlOrStream instanceof Uint8Array) {
++      inputStream = Readable.from(
++        [Buffer.from(urlOrStream.buffer, urlOrStream.byteOffset, urlOrStream.byteLength)],
++        { objectMode: false }
++      );
+     } else {
+       inputStream = urlOrStream;
+     }
++    if (superseded()) {
++      inputStream?.destroy?.();
++      return;
++    }
+     const source = new AudioSource(SAMPLE_RATE, CHANNELS);
+     this.audioSource = source;
+     const track = LocalAudioTrack.createAudioTrack("audio", source);
+     this.audioTrack = track;
      const options = new TrackPublishOptions();
      options.source = TrackSource.SOURCE_MICROPHONE;
-     await this.room.localParticipant.publishTrack(track, options);
+-    await this.room.localParticipant.publishTrack(track, options);
++    try {
++      await this.room.localParticipant.publishTrack(track, options);
++    } catch (e) {
++      inputStream?.destroy?.();
++      throw e;
++    }
 +    if (superseded()) {
-+      inputStream.destroy?.();
++      inputStream?.destroy?.();
++      return;
++    }
++    let decoder;
++    try {
++      decoder = await this._acquireOpusDecoder();
++    } catch (e) {
++      inputStream?.destroy?.();
++      throw e;
++    }
++    if (superseded() || !decoder) {
++      inputStream?.destroy?.();
 +      return;
 +    }
      const demuxer = new opus.WebmDemuxer();
-     inputStream.pipe(demuxer);
+-    inputStream.pipe(demuxer);
      this.currentStream = demuxer;
-     const decoder = new OpusDecoder({ sampleRate: SAMPLE_RATE, channels: CHANNELS });
-     await decoder.ready;
-+    if (superseded()) return;
+-    const decoder = new OpusDecoder({ sampleRate: SAMPLE_RATE, channels: CHANNELS });
+-    await decoder.ready;
++    this._currentInputStream = inputStream;
      this._playing = true;
-     let sampleBuffer = new Int16Array(0);
-     let opusBuffer = new Uint8Array(0);
-@@ -1338,7 +1346,7 @@ var LiveKitRtcConnection = class extends EventEmitter {
-         newBuffer.set(sampleBuffer);
-         newBuffer.set(int16, sampleBuffer.length);
-         sampleBuffer = newBuffer;
+-    let sampleBuffer = new Int16Array(0);
+-    let opusBuffer = new Uint8Array(0);
+-    let _streamEnded = false;
++    let pcmBuf = new Int16Array(PCM_INITIAL_CAPACITY);
++    let pcmStart = 0;
++    let pcmEnd = 0;
++    const frameOut = new Int16Array(FRAME_SAMPLES);
++    const audioFrame = new AudioFrame(frameOut, SAMPLE_RATE, CHANNELS, FRAME_SAMPLES);
++    let opusBuffer = EMPTY_BYTES;
+     let framesCaptured = 0;
+     const processOneOpusFrame = async (frame) => {
+-      if (frame.length < 2) return;
++      if (frame.length < 2 || !this._playing || superseded() || !source || this._opusDecoder !== decoder) return;
+       try {
++        this._opusDecoderDirty = true;
+         const result = decoder.decodeFrame(frame);
+-        if (!result?.channelData?.[0]?.length) return;
+-        const int16 = floatToInt16(result.channelData[0]);
+-        const newBuffer = new Int16Array(sampleBuffer.length + int16.length);
+-        newBuffer.set(sampleBuffer);
+-        newBuffer.set(int16, sampleBuffer.length);
+-        sampleBuffer = newBuffer;
 -        while (sampleBuffer.length >= FRAME_SAMPLES && this._playing && source) {
-+        while (sampleBuffer.length >= FRAME_SAMPLES && this._playing && !superseded() && source) {
-           const rawSamples = sampleBuffer.subarray(0, FRAME_SAMPLES);
-           sampleBuffer = sampleBuffer.subarray(FRAME_SAMPLES).slice();
-           const outSamples = applyVolumeToInt16(rawSamples, this._volume);
-@@ -1359,14 +1367,14 @@ var LiveKitRtcConnection = class extends EventEmitter {
-     const drainOpusQueue = async () => {
-       if (processing || opusFrameQueue.length === 0) return;
-       processing = true;
--      while (opusFrameQueue.length > 0 && this._playing && source) {
-+      while (opusFrameQueue.length > 0 && this._playing && !superseded() && source) {
-         const frame = opusFrameQueue.shift();
-         await processOneOpusFrame(frame);
+-          const rawSamples = sampleBuffer.subarray(0, FRAME_SAMPLES);
+-          sampleBuffer = sampleBuffer.subarray(FRAME_SAMPLES).slice();
+-          const outSamples = applyVolumeToInt16(rawSamples, this._volume);
+-          const audioFrame = new AudioFrame(outSamples, SAMPLE_RATE, CHANNELS, FRAME_SAMPLES);
++        const channelData = result?.channelData?.[0];
++        if (!channelData?.length) return;
++        const n = channelData.length;
++        const pending = pcmEnd - pcmStart;
++        if (pcmEnd + n > pcmBuf.length) {
++          if (pending + n <= pcmBuf.length) {
++            if (pending > 0) pcmBuf.copyWithin(0, pcmStart, pcmEnd);
++            pcmStart = 0;
++            pcmEnd = pending;
++          } else {
++            const grown = new Int16Array(Math.max(pcmBuf.length * 2, pending + n));
++            if (pending > 0) grown.set(pcmBuf.subarray(pcmStart, pcmEnd), 0);
++            pcmBuf = grown;
++            pcmStart = 0;
++            pcmEnd = pending;
++          }
++        }
++        floatToInt16Into(channelData, pcmBuf, pcmEnd);
++        pcmEnd += n;
++        while (pcmEnd - pcmStart >= FRAME_SAMPLES && this._playing && !superseded() && source) {
++          writeFrameWithVolume(pcmBuf, pcmStart, FRAME_SAMPLES, frameOut, this._volume);
++          pcmStart += FRAME_SAMPLES;
++          if (pcmStart === pcmEnd) {
++            pcmStart = 0;
++            pcmEnd = 0;
++          }
+           if (source.queuedDuration > 500) {
+             await source.waitForPlayout();
++            if (!this._playing || superseded() || !source) return;
+           }
+           await source.captureFrame(audioFrame);
+           framesCaptured++;
+@@ -1354,75 +1504,113 @@ var LiveKitRtcConnection = class extends EventEmitter {
        }
-       processing = false;
+     };
+     let firstChunk = true;
+-    let processing = false;
+     const opusFrameQueue = [];
+-    const drainOpusQueue = async () => {
+-      if (processing || opusFrameQueue.length === 0) return;
+-      processing = true;
+-      while (opusFrameQueue.length > 0 && this._playing && source) {
+-        const frame = opusFrameQueue.shift();
+-        await processOneOpusFrame(frame);
+-      }
+-      processing = false;
++    let opusQueueHead = 0;
++    let drainPromise = null;
++    const drainOpusQueue = () => {
++      if (drainPromise) return drainPromise;
++      if (opusQueueHead >= opusFrameQueue.length) return Promise.resolve();
++      drainPromise = (async () => {
++        try {
++          while (opusQueueHead < opusFrameQueue.length && this._playing && !superseded() && source) {
++            const frame = opusFrameQueue[opusQueueHead];
++            opusFrameQueue[opusQueueHead] = void 0;
++            opusQueueHead++;
++            if (opusQueueHead === opusFrameQueue.length) {
++              opusFrameQueue.length = 0;
++              opusQueueHead = 0;
++            } else if (opusQueueHead >= 64 && opusQueueHead * 2 >= opusFrameQueue.length) {
++              opusFrameQueue.splice(0, opusQueueHead);
++              opusQueueHead = 0;
++            }
++            await processOneOpusFrame(frame);
++          }
++        } finally {
++          drainPromise = null;
++        }
++      })();
++      return drainPromise;
      };
      demuxer.on("data", (chunk) => {
 -      if (!this._playing) return;
@@ -159,46 +826,116 @@ index 3e6111ac2add647604114260ed7debde244ca014..c1ccc9eb2d032426f25423afc86e6a4d
        if (firstChunk) {
          this.audioDebug("first audio chunk received", { size: chunk.length });
          firstChunk = false;
-@@ -1384,6 +1392,7 @@ var LiveKitRtcConnection = class extends EventEmitter {
+       }
+-      opusBuffer = concatUint8Arrays(opusBuffer, new Uint8Array(chunk));
+-      while (opusBuffer.length > 0) {
+-        const parsed = parseOpusPacketBoundaries(opusBuffer);
+-        if (!parsed) break;
+-        opusBuffer = opusBuffer.slice(parsed.consumed);
+-        for (const frame of parsed.frames) {
+-          opusFrameQueue.push(frame);
++      const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
++      if (opusBuffer.length === 0 && bytes.length >= 2) {
++        opusFrameQueue.push(bytes);
++      } else {
++        opusBuffer = concatUint8Arrays(opusBuffer, bytes);
++        if (opusBuffer.length >= 2) {
++          opusFrameQueue.push(opusBuffer);
++          opusBuffer = EMPTY_BYTES;
+         }
+       }
+       drainOpusQueue().catch((e) => this.audioDebug("drainOpusQueue error", { error: String(e) }));
      });
      demuxer.on("error", (err) => {
        this.audioDebug("demuxer error", { error: err.message });
++      inputStream?.destroy?.();
 +      if (superseded()) return;
        this._playing = false;
        this.currentStream = null;
++      this._currentInputStream = null;
        this.emit("error", err);
-@@ -1391,11 +1400,11 @@ var LiveKitRtcConnection = class extends EventEmitter {
+     });
      demuxer.on("end", async () => {
-       _streamEnded = true;
+-      _streamEnded = true;
        this.audioDebug("stream ended", { framesCaptured });
 -      while ((processing || opusFrameQueue.length > 0) && this._playing && source && !source.closed) {
-+      while ((processing || opusFrameQueue.length > 0) && this._playing && !superseded() && source && !source.closed) {
-         await drainOpusQueue();
-         await new Promise((r) => setTimeout(r, 10));
-       }
+-        await drainOpusQueue();
+-        await new Promise((r) => setTimeout(r, 10));
+-      }
 -      while (sampleBuffer.length >= FRAME_SAMPLES && this._playing && source) {
-+      while (sampleBuffer.length >= FRAME_SAMPLES && this._playing && !superseded() && source) {
-         const rawSamples = sampleBuffer.subarray(0, FRAME_SAMPLES);
-         sampleBuffer = sampleBuffer.subarray(FRAME_SAMPLES).slice();
-         const outSamples = applyVolumeToInt16(rawSamples, this._volume);
-@@ -1403,7 +1412,7 @@ var LiveKitRtcConnection = class extends EventEmitter {
-         await source.captureFrame(audioFrame);
-         framesCaptured++;
-       }
+-        const rawSamples = sampleBuffer.subarray(0, FRAME_SAMPLES);
+-        sampleBuffer = sampleBuffer.subarray(FRAME_SAMPLES).slice();
+-        const outSamples = applyVolumeToInt16(rawSamples, this._volume);
+-        const audioFrame = new AudioFrame(outSamples, SAMPLE_RATE, CHANNELS, FRAME_SAMPLES);
+-        await source.captureFrame(audioFrame);
+-        framesCaptured++;
+-      }
 -      if (sampleBuffer.length > 0 && this._playing && source) {
-+      if (sampleBuffer.length > 0 && this._playing && !superseded() && source) {
-         const padded = new Int16Array(FRAME_SAMPLES);
-         padded.set(sampleBuffer);
-         const outSamples = applyVolumeToInt16(padded, this._volume);
-@@ -1411,6 +1420,7 @@ var LiveKitRtcConnection = class extends EventEmitter {
-         await source.captureFrame(audioFrame);
-         framesCaptured++;
+-        const padded = new Int16Array(FRAME_SAMPLES);
+-        padded.set(sampleBuffer);
+-        const outSamples = applyVolumeToInt16(padded, this._volume);
+-        const audioFrame = new AudioFrame(outSamples, SAMPLE_RATE, CHANNELS, FRAME_SAMPLES);
+-        await source.captureFrame(audioFrame);
+-        framesCaptured++;
++      try {
++        while ((drainPromise || opusQueueHead < opusFrameQueue.length) && this._playing && !superseded() && source && !source.closed) {
++          await (drainPromise ?? drainOpusQueue());
++        }
++        while (pcmEnd - pcmStart >= FRAME_SAMPLES && this._playing && !superseded() && source && !source.closed) {
++          writeFrameWithVolume(pcmBuf, pcmStart, FRAME_SAMPLES, frameOut, this._volume);
++          pcmStart += FRAME_SAMPLES;
++          if (pcmStart === pcmEnd) {
++            pcmStart = 0;
++            pcmEnd = 0;
++          }
++          await source.captureFrame(audioFrame);
++          framesCaptured++;
++        }
++        const remaining = pcmEnd - pcmStart;
++        if (remaining > 0 && this._playing && !superseded() && source && !source.closed) {
++          writeFrameWithVolume(pcmBuf, pcmStart, remaining, frameOut, this._volume);
++          pcmStart = 0;
++          pcmEnd = 0;
++          await source.captureFrame(audioFrame);
++          framesCaptured++;
++        }
++      } catch (err) {
++        if (!superseded() && VOICE_DEBUG) this.audioDebug("end flush error", { error: String(err) });
        }
 +      if (superseded()) return;
        this.audioDebug("playback complete", { framesCaptured });
        this._playing = false;
        this.currentStream = null;
-@@ -1458,6 +1468,7 @@ var LiveKitRtcConnection = class extends EventEmitter {
+-      if (this.audioTrack) {
+-        await this.audioTrack.close();
++      this._currentInputStream = null;
++      if (this.audioTrack === track) {
+         this.audioTrack = null;
++        await track.close().catch(() => {
++        });
+       }
+-      if (this.audioSource) {
+-        await this.audioSource.close();
++      if (this.audioSource === source) {
+         this.audioSource = null;
++        await source.close().catch(() => {
++        });
+       }
+     });
++    inputStream.on?.("error", (err) => {
++      this.audioDebug("input stream error", { error: err.message });
++      demuxer.destroy();
++      if (superseded()) return;
++      this._playing = false;
++      this.currentStream = null;
++      this._currentInputStream = null;
++      this.emit("error", err);
++    });
++    inputStream.pipe(demuxer);
+   }
+   /**
+    * Stop video playback and unpublish the video track from the LiveKit room.
+@@ -1458,11 +1646,14 @@ var LiveKitRtcConnection = class extends EventEmitter {
    }
    /** Stop playback and clear both audio and video tracks. */
    stop() {
@@ -206,3 +943,30 @@ index 3e6111ac2add647604114260ed7debde244ca014..c1ccc9eb2d032426f25423afc86e6a4d
      this._playing = false;
      this.stopVideo();
      this.clearReceiveSubscriptions();
+     if (this.currentStream?.destroy) this.currentStream.destroy();
+     this.currentStream = null;
++    if (this._currentInputStream?.destroy) this._currentInputStream.destroy();
++    this._currentInputStream = null;
+     if (this.audioTrack) {
+       this.audioTrack.close().catch(() => {
+       });
+@@ -1478,6 +1669,7 @@ var LiveKitRtcConnection = class extends EventEmitter {
+   disconnect() {
+     this._destroyed = true;
+     this.stop();
++    this._freeOpusDecoder();
+     if (this.room) {
+       this.room.disconnect().catch(() => {
+       });
+@@ -1779,6 +1971,11 @@ var VoiceConnection = class extends EventEmitter2 {
+         this.emit("error", err);
+         return;
+       }
++    } else if (urlOrStream instanceof Uint8Array) {
++      inputStream = Readable2.from(
++        [Buffer.from(urlOrStream.buffer, urlOrStream.byteOffset, urlOrStream.byteLength)],
++        { objectMode: false }
++      );
+     } else {
+       inputStream = urlOrStream;
+     }

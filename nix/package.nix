@@ -59,7 +59,7 @@ let
     impureEnvVars = lib.fetchers.proxyImpureEnvVars;
     outputHashMode = "recursive";
     outputHashAlgo = "sha256";
-    outputHash = "sha256-1PxAKpvl657KM9/VNFOvUuxkD2E5b+Sl9VYKHrCCAPM=";
+    outputHash = "sha256-C0Kgc8NeaVa1eFRPdBZRB5XTpLEKDRY5AlQXQYRWsNU=";
   };
 in
 stdenvNoCC.mkDerivation {

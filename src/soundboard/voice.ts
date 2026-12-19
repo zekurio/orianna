@@ -1,6 +1,6 @@
 import { Events } from "@fluxerjs/core";
 import type { VoiceConnectionLike, VoiceManager } from "@fluxerjs/voice";
-import { Context, Deferred, Duration, Effect, FiberMap, FiberSet, FileSystem, Layer, Semaphore } from "effect";
+import { Context, Deferred, Duration, Effect, FiberMap, FiberSet, Layer, Semaphore } from "effect";
 import { refuse, UserError } from "../commands/command.ts";
 import { Fluxer, listen, request } from "../fluxer.ts";
 import { tagLogs } from "../log.ts";
@@ -42,7 +42,7 @@ export interface PlayableSound {
 }
 
 /**
- * fluxer.js reads the file as it plays, and hands audio to LiveKit a little
+ * fluxer.js decodes the audio as it plays and hands frames to LiveKit a little
  * ahead, so the sound is over a moment after its length.
  */
 const TAIL = Duration.millis(300);
@@ -75,7 +75,6 @@ export class Voice extends Context.Service<
     Voice,
     Effect.gen(function* () {
       const { client } = yield* Fluxer;
-      const fs = yield* FileSystem.FileSystem;
       /** guildId -> userId -> channelId, tracked before login without loading @fluxerjs/voice. */
       const voiceStates = new Map<string, Map<string, string>>();
       /** For what fluxer.js reports with events, logged like everything else. */
@@ -204,8 +203,7 @@ export class Voice extends Context.Service<
 
       /**
        * Plays the sound and waits it out, then the idle time, then leaves.
-       * `started` says whether it got going. The file fluxer.js reads goes
-       * when the fiber ends, however it ends.
+       * `started` says whether it got going.
        */
       const session = (
         guildId: string,
@@ -215,11 +213,8 @@ export class Voice extends Context.Service<
         started: Deferred.Deferred<void, UserError>,
       ) =>
         Effect.gen(function* () {
-          const file = yield* fs.makeTempFileScoped({ prefix: "orianna-sound-", suffix: ".webm" });
-          // Cut off, it stops before its file goes.
           yield* Effect.addFinalizer(() => Effect.sync(() => connection.stop()));
-          yield* fs.writeFile(file, sound.audio);
-          yield* Effect.uninterruptible(Effect.tryPromise(() => connection.play(file)));
+          yield* Effect.uninterruptible(Effect.tryPromise(() => connection.play(sound.audio)));
           // fluxer.js tells of a failure to play only with an `error` event.
           if (!connection.playing) {
             yield* Deferred.fail(started, COULD_NOT_PLAY);
