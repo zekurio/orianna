@@ -1,4 +1,4 @@
-import type { BuildOutput } from "bun";
+import type { BuildOutput, BunPlugin } from "bun";
 import tailwind from "bun-plugin-tailwind";
 import type { Encoding, WebFile } from "../src/web/assets.ts";
 import cn from "./cn.ts";
@@ -16,6 +16,9 @@ import voice, { VOICE_EXTERNALS } from "./voice.ts";
 // src/web/assets.ts serves them.
 
 const WEB = "dist/web";
+const ENCODINGS: readonly Encoding[] = ["br", "gzip"];
+const COMPRESSIBLE = /^(text\/|application\/(javascript|json)|image\/svg)/;
+const WOFF2_DATA_URL = /url\(\s*["']?data:font\/woff2;base64,([A-Za-z0-9+/=]+)["']?\s*\)/g;
 
 // What --production does. scripts/solid.ts reads it too, to leave out the
 // names Solid's development build shows.
@@ -46,6 +49,51 @@ function unlowered(css: string): string {
   return css.replace(/\(max-width:calc\(([\d.]+[a-z]+) - \.001px\)\)/g, "(width<$1)");
 }
 
+/**
+ * Bun base64-inlines `@font-face` WOFF2 files into the stylesheet, bloating
+ * render-blocking CSS and defeating `font-display: swap` and `unicode-range`.
+ * Pull each subset out into a content-hashed `.woff2` asset instead.
+ */
+function extractFonts(
+  css: string,
+  extracted: Map<string, { readonly file: WebFile; readonly bytes: Uint8Array }>,
+): string {
+  return css.replace(WOFF2_DATA_URL, (_match, base64: string) => {
+    const bytes = Buffer.from(base64, "base64");
+    const hash = Bun.hash(bytes).toString(36);
+    const name = `${hash}.woff2`;
+    if (!extracted.has(name)) {
+      extracted.set(name, {
+        file: { name, type: "font/woff2", etag: hash, encodings: [] },
+        bytes,
+      });
+    }
+    return `url(/${name})`;
+  });
+}
+
+/**
+ * `@fluxerjs/util` ships a 323 KiB `:shortcode:` table that only
+ * `@fluxerjs/core`'s shortcode fallback reads. Ori rejects shortcodes in
+ * `src/emoji.ts` and only sends Unicode emoji or `name:id`, so empty it out.
+ */
+const stripShortcodes: BunPlugin = {
+  name: "strip-fluxer-emoji-shortcodes",
+  setup(build) {
+    build.onLoad({ filter: /[\\/]@fluxerjs[\\/]util[\\/]dist[\\/]index\.m?js$/ }, async ({ path }) => {
+      const source = await Bun.file(path).text();
+      const stripped = source.replace(
+        /^var UNICODE_EMOJI_SHORTCODES = \{[^\n]*\};$/m,
+        "var UNICODE_EMOJI_SHORTCODES = {};",
+      );
+      if (stripped === source) {
+        throw new Error(`UNICODE_EMOJI_SHORTCODES literal not found in ${path}`);
+      }
+      return { contents: stripped, loader: "js" };
+    });
+  },
+};
+
 await Bun.$`rm -rf ${WEB}`;
 const web = check(
   await Bun.build({
@@ -62,26 +110,37 @@ const web = check(
   }),
 );
 
-const files: WebFile[] = [];
-for (const output of web.outputs) {
-  const name = output.path.slice(output.path.lastIndexOf("/") + 1);
-  let body = new Uint8Array(await output.arrayBuffer());
-  if (output.type.startsWith("text/css")) {
-    body = new TextEncoder().encode(unlowered(new TextDecoder().decode(body)));
-    await Bun.write(output.path, body);
-  }
-  const encodings: Encoding[] = [];
-  // Images and fonts are compressed already.
-  if (/^(text\/|application\/(javascript|json)|image\/svg)/.test(output.type)) {
-    for (const encoding of ["br", "gzip"] as const) {
-      const compressed = await compress(body, encoding);
-      if (compressed.byteLength >= body.byteLength) continue;
-      await Bun.write(`${WEB}/${name}.${encoding}`, compressed);
-      encodings.push(encoding);
+const extractedFonts = new Map<string, { readonly file: WebFile; readonly bytes: Uint8Array }>();
+
+const outputFiles = await Promise.all(
+  web.outputs.map(async (output): Promise<WebFile> => {
+    const name = output.path.slice(output.path.lastIndexOf("/") + 1);
+    let body = new Uint8Array(await output.arrayBuffer());
+    if (output.type.startsWith("text/css")) {
+      const css = extractFonts(unlowered(new TextDecoder().decode(body)), extractedFonts);
+      body = new TextEncoder().encode(css);
+      await Bun.write(output.path, body);
     }
-  }
-  files.push({ name, type: output.type, etag: Bun.hash(body).toString(36), encodings });
-}
+    let encodings: Encoding[] = [];
+    // Images and fonts are compressed already.
+    if (COMPRESSIBLE.test(output.type)) {
+      const compressed = await Promise.all(
+        ENCODINGS.map(async (encoding) => {
+          const out = await compress(body, encoding);
+          if (out.byteLength >= body.byteLength) return undefined;
+          await Bun.write(`${WEB}/${name}.${encoding}`, out);
+          return encoding;
+        }),
+      );
+      encodings = compressed.filter((e): e is Encoding => e !== undefined);
+    }
+    return { name, type: output.type, etag: Bun.hash(body).toString(36), encodings };
+  }),
+);
+
+await Promise.all(Array.from(extractedFonts.values(), ({ file, bytes }) => Bun.write(`${WEB}/${file.name}`, bytes)));
+
+const files: WebFile[] = [...outputFiles, ...Array.from(extractedFonts.values(), ({ file }) => file)];
 
 check(
   await Bun.build({
@@ -96,7 +155,7 @@ check(
     bytecode: true,
     format: "esm",
     minify: true,
-    plugins: [voice],
+    plugins: [voice, stripShortcodes],
     external: VOICE_EXTERNALS,
     // src/web/server.ts serves these instead of bundling the app itself.
     define: { ...define, "process.env.ORIANNA_WEB_FILES": JSON.stringify(JSON.stringify(files)) },

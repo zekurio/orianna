@@ -43,21 +43,42 @@ export function appRoutes(list: readonly WebFile[]): AppRoutes {
 }
 
 function respond(dir: string, file: WebFile, cacheControl: string): (req: Request) => Response {
+  const etag = `W/"${file.etag}"`;
   const headers: Record<string, string> = {
     "Content-Type": file.type,
     // Weak, since the bytes differ with the encoding.
-    ETag: `W/"${file.etag}"`,
+    ETag: etag,
     "Cache-Control": cacheControl,
     ...(file.encodings.length ? { Vary: "Accept-Encoding" } : {}),
   };
+  const notModified: ResponseInit = { status: 304, headers };
+  // Pre-build handles and headers once; files are read from the executable,
+  // rather than kept a second time in memory.
+  const rawFile = Bun.file(`${dir}/${file.name}`);
+  const rawInit: ResponseInit = { headers };
+
+  if (file.encodings.length === 0) {
+    return (req) => {
+      if (req.headers.get("if-none-match") === etag) return new Response(null, notModified);
+      return new Response(rawFile, rawInit);
+    };
+  }
+
+  const variants = file.encodings.map((encoding) => ({
+    encoding,
+    file: Bun.file(`${dir}/${file.name}.${encoding}`),
+    init: { headers: { ...headers, "Content-Encoding": encoding } } satisfies ResponseInit,
+  }));
+
   return (req) => {
-    if (req.headers.get("if-none-match") === headers.ETag) return new Response(null, { status: 304, headers });
-    const accepted = req.headers.get("accept-encoding") ?? "";
-    const encoding = file.encodings.find((e) => accepted.includes(e));
-    // Read from the executable, rather than kept a second time in memory.
-    if (!encoding) return new Response(Bun.file(`${dir}/${file.name}`), { headers });
-    return new Response(Bun.file(`${dir}/${file.name}.${encoding}`), {
-      headers: { ...headers, "Content-Encoding": encoding },
-    });
+    if (req.headers.get("if-none-match") === etag) return new Response(null, notModified);
+    const accepted = req.headers.get("accept-encoding");
+    if (accepted) {
+      for (let i = 0; i < variants.length; i++) {
+        const variant = variants[i]!;
+        if (accepted.includes(variant.encoding)) return new Response(variant.file, variant.init);
+      }
+    }
+    return new Response(rawFile, rawInit);
   };
 }

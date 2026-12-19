@@ -9,9 +9,9 @@
 @import "tw-animate-css";
 @import "./shadcn.css";
 
-/* Fredoka for headings, in Latin. Bun inlines fonts into the stylesheet, so
-   each subset loads with it whether a page uses it or not, and the Hebrew
-   one @fontsource-variable/fredoka/wght.css adds is left out. */
+/* Fredoka for headings, in Latin. Kept explicit so the Hebrew subset
+   @fontsource-variable/fredoka/wght.css adds stays out; scripts/build.ts
+   extracts each subset from the built stylesheet into its own .woff2 asset. */
 @font-face {
   font-family: "Fredoka Variable";
   font-style: normal;
