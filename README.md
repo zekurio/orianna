@@ -67,6 +67,10 @@ database in `/var/lib/orianna`. It hands the token to the service as a systemd
 credential, so the file can stay readable by root only. For the web
 interface, add `web` to `settings` and set `clientSecretFile`.
 
+The package's `orianna` sets `BUN_JSC_smallHeapGrowthFactor=1.35`, which
+keeps the heap about 28 MiB smaller under load for a little throughput. Set
+the variable in the service's environment to change it.
+
 ### Anywhere else
 
 ```sh

@@ -59,7 +59,7 @@ let
     impureEnvVars = lib.fetchers.proxyImpureEnvVars;
     outputHashMode = "recursive";
     outputHashAlgo = "sha256";
-    outputHash = "sha256-C0Kgc8NeaVa1eFRPdBZRB5XTpLEKDRY5AlQXQYRWsNU=";
+    outputHash = "sha256-vbDLscxMdZJzYTh+Hq5X/tW9SQHUNax9y+BNNn+Z4Xg=";
   };
 in
 stdenvNoCC.mkDerivation {
@@ -106,14 +106,18 @@ stdenvNoCC.mkDerivation {
   installPhase = ''
     runHook preInstall
     # Emoji and sticker images are processed with ImageMagick's `magick`,
-    # and sounds with ffmpeg.
+    # and sounds with ffmpeg. A smaller heap growth factor makes JSC collect
+    # before the heap balloons under load, which costs a little throughput;
+    # set BUN_JSC_smallHeapGrowthFactor in the environment to change it.
     install -Dm755 dist/orianna $out/bin/orianna
-    wrapProgram $out/bin/orianna --prefix PATH : ${
-      lib.makeBinPath [
-        imagemagick
-        ffmpeg-headless
-      ]
-    }
+    wrapProgram $out/bin/orianna \
+      --prefix PATH : ${
+        lib.makeBinPath [
+          imagemagick
+          ffmpeg-headless
+        ]
+      } \
+      --set-default BUN_JSC_smallHeapGrowthFactor 1.35
     runHook postInstall
   '';
   # Bun keeps the program in the executable's `.bun` section. Stripping drops
