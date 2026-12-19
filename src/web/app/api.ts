@@ -1,8 +1,8 @@
 import { Cause, Layer } from "effect";
-import { FetchHttpClient } from "effect/http";
 import { AtomRpc } from "effect/reactivity";
-import { RpcClient, RpcSerialization } from "effect/rpc";
+import { RpcSerialization } from "effect/rpc";
 import { WebRpcs } from "../rpc.ts";
+import { layerProtocolFetch } from "./protocol.ts";
 
 /** How long idle query results stay cached after their page unmounts. */
 const QUERY_TTL = "1 minute";
@@ -10,9 +10,7 @@ const QUERY_TTL = "1 minute";
 /** The calls in rpc.ts, as atoms, like `Api.query("session", undefined)`. */
 export class Api extends AtomRpc.Service<Api>()("orianna/web/Api", {
   group: WebRpcs,
-  protocol: RpcClient.layerProtocolHttp({ url: `${window.location.origin}/rpc` }).pipe(
-    Layer.provide([FetchHttpClient.layer, RpcSerialization.layerNdjson]),
-  ),
+  protocol: layerProtocolFetch(`${window.location.origin}/rpc`).pipe(Layer.provide(RpcSerialization.layerNdjson)),
 }) {}
 
 // Queries default to QUERY_TTL so switching tabs reuses cached results while
