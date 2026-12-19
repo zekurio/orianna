@@ -4,7 +4,7 @@ import type { InvalidSettings, SoundboardConfig } from "../config.ts";
 import { parseEmoji } from "../emoji.ts";
 import type { FluxerError } from "../fluxer.ts";
 import { CurrentGuild } from "../guild.ts";
-import { GuildAccess, type Permission } from "../permissions/rules.ts";
+import { GuildAccess, type MemberPermissions, type Permission } from "../permissions/rules.ts";
 import { Settings } from "../settings/settings.ts";
 import { isSoundName, SOUND_NAME_RULE, soundKey } from "../web/rpc.ts";
 import { Audio } from "./audio.ts";
@@ -48,10 +48,15 @@ const allow = (
   userId: string,
   permission: Permission,
   message: string,
+  permissions?: MemberPermissions,
 ): Effect.Effect<void, UserError | FluxerError, GuildAccess> =>
-  Effect.gen(function* () {
-    if (!(yield* (yield* GuildAccess).can(userId, permission))) return yield* refuse(message);
-  });
+  permissions
+    ? permissions.has(permission)
+      ? Effect.void
+      : refuse(message)
+    : Effect.gen(function* () {
+        if (!(yield* (yield* GuildAccess).can(userId, permission))) return yield* refuse(message);
+      });
 
 /** The name as it's stored, or why it can't be used. */
 const checkName = (input: string): Effect.Effect<string, SoundProblem, Settings> =>
@@ -92,13 +97,15 @@ const taken = (name: string) =>
 export const mayEdit = (
   userId: string,
   sound: SoundSummary,
-): Effect.Effect<boolean, UserError | FluxerError, GuildAccess> =>
-  Effect.gen(function* () {
-    const access = yield* GuildAccess;
-    if (yield* access.can(userId, "soundboard.manage")) return true;
-    if (sound.addedBy !== userId) return false;
-    return yield* access.can(userId, "soundboard.add");
+  permissions?: MemberPermissions,
+): Effect.Effect<boolean, UserError | FluxerError, GuildAccess> => {
+  const check = (perms: MemberPermissions) =>
+    perms.has("soundboard.manage") || (sound.addedBy === userId && perms.has("soundboard.add"));
+  if (permissions) return Effect.succeed(check(permissions));
+  return Effect.gen(function* () {
+    return check(yield* (yield* GuildAccess).permissionsOf(userId));
   });
+};
 
 /** Human-readable file size, e.g. "8 MiB" or "512 KiB". */
 function formatBytes(bytes: number): string {
@@ -151,13 +158,12 @@ export interface EditSoundChange {
 export const previewSound = (
   userId: string,
   file: Uint8Array,
+  permissions?: MemberPermissions,
 ): Effect.Effect<Uint8Array, UserError | SoundProblem | FluxerError, SoundboardServices | Audio> =>
   Effect.gen(function* () {
     const config = yield* whileOn;
-    const access = yield* GuildAccess;
-    const canPreview =
-      (yield* access.can(userId, "soundboard.add")) || (yield* access.can(userId, "soundboard.manage"));
-    if (!canPreview) return yield* refuse(ADD);
+    const perms = permissions ?? (yield* (yield* GuildAccess).permissionsOf(userId));
+    if (!perms.has("soundboard.add") && !perms.has("soundboard.manage")) return yield* refuse(ADD);
     yield* checkFile(file, config.maxFileBytes);
     return yield* (yield* Audio)
       .preview(file)
@@ -168,6 +174,7 @@ export const previewSound = (
 export const addSound = (
   userId: string,
   sound: NewSound,
+  permissions?: MemberPermissions,
 ): Effect.Effect<
   { readonly sound: SoundSummary; readonly cut: boolean },
   UserError | SoundProblem | FluxerError,
@@ -175,7 +182,7 @@ export const addSound = (
 > =>
   Effect.gen(function* () {
     const config = yield* whileOn;
-    yield* allow(userId, "soundboard.add", ADD);
+    yield* allow(userId, "soundboard.add", ADD, permissions);
     const name = yield* checkName(sound.name);
     const emoji = yield* checkEmoji(sound.emoji);
 
@@ -217,13 +224,14 @@ export const editSound = (
   userId: string,
   id: number,
   change: EditSoundChange,
+  permissions?: MemberPermissions,
 ): Effect.Effect<SoundSummary, UserError | SoundProblem | FluxerError, SoundboardServices | Audio> =>
   Effect.gen(function* () {
     const config = yield* whileOn;
     const sounds = yield* Sounds;
     const sound = yield* sounds.byId(id);
     if (!sound) return yield* refuse(NO_SUCH_SOUND);
-    if (!(yield* mayEdit(userId, sound))) return yield* refuse(EDIT);
+    if (!(yield* mayEdit(userId, sound, permissions))) return yield* refuse(EDIT);
 
     const name = yield* checkName(change.name);
     const emoji = yield* checkEmoji(change.emoji);
@@ -264,13 +272,14 @@ export const editSound = (
 export const removeSound = (
   userId: string,
   id: number,
+  permissions?: MemberPermissions,
 ): Effect.Effect<SoundSummary, UserError | FluxerError, SoundboardServices> =>
   Effect.gen(function* () {
     yield* whileOn;
     const sounds = yield* Sounds;
     const sound = yield* sounds.byId(id);
     if (!sound) return yield* refuse(NO_SUCH_SOUND);
-    if (!(yield* mayEdit(userId, sound))) return yield* refuse(EDIT);
+    if (!(yield* mayEdit(userId, sound, permissions))) return yield* refuse(EDIT);
     if (!(yield* sounds.remove(id))) return yield* refuse(NO_SUCH_SOUND);
     return sound;
   });
@@ -279,10 +288,11 @@ export const removeSound = (
 export const playSound = (
   userId: string,
   sound: SoundSummary,
+  permissions?: MemberPermissions,
 ): Effect.Effect<{ readonly channelId: string; readonly channel: string }, UserError | FluxerError, SoundboardServices> =>
   Effect.gen(function* () {
     const config = yield* whileOn;
-    yield* allow(userId, "soundboard.play", PLAY);
+    yield* allow(userId, "soundboard.play", PLAY, permissions);
     const { id: guildId } = yield* CurrentGuild;
     const voice = yield* Voice;
     const channel = yield* voice.channelOf(guildId, userId);
@@ -302,10 +312,13 @@ export const playSound = (
   });
 
 /** Stops what plays and leaves voice. */
-export const stopSounds = (userId: string): Effect.Effect<void, UserError | FluxerError, SoundboardServices> =>
+export const stopSounds = (
+  userId: string,
+  permissions?: MemberPermissions,
+): Effect.Effect<void, UserError | FluxerError, SoundboardServices> =>
   Effect.gen(function* () {
     yield* whileOn;
-    yield* allow(userId, "soundboard.play", PLAY);
+    yield* allow(userId, "soundboard.play", PLAY, permissions);
     const { id: guildId } = yield* CurrentGuild;
     yield* (yield* Voice).stop(guildId);
   });
@@ -314,16 +327,20 @@ export const stopSounds = (userId: string): Effect.Effect<void, UserError | Flux
 export const setSoundboard = (
   config: unknown,
   userId: string,
+  permissions?: MemberPermissions,
 ): Effect.Effect<void, UserError | InvalidSettings | FluxerError, SoundboardServices> =>
   Effect.gen(function* () {
-    yield* allow(userId, "soundboard.manage", MANAGE);
+    yield* allow(userId, "soundboard.manage", MANAGE, permissions);
     yield* (yield* Settings).update((current) => Effect.succeed({ ...current, soundboard: config }), userId);
   });
 
 /** Turns the soundboard off, keeping the sounds. */
-export const disableSoundboard = (userId: string): Effect.Effect<void, UserError | FluxerError, SoundboardServices> =>
+export const disableSoundboard = (
+  userId: string,
+  permissions?: MemberPermissions,
+): Effect.Effect<void, UserError | FluxerError, SoundboardServices> =>
   Effect.gen(function* () {
-    yield* allow(userId, "soundboard.manage", MANAGE);
+    yield* allow(userId, "soundboard.manage", MANAGE, permissions);
     yield* (yield* Settings).update(({ soundboard: _soundboard, ...rest }) => Effect.succeed(rest), userId).pipe(
       // Nothing else refers to the soundboard, so this is down to the settings as a whole.
       Effect.catchTag("InvalidSettings", (err) =>

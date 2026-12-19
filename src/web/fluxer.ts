@@ -7,6 +7,8 @@ const TIMEOUT_MS = 15_000;
 
 const Token = Schema.Struct({ access_token: Schema.String });
 const UserInfo = Schema.Struct({ id: Schema.String });
+const decodeToken = Schema.decodeUnknownEffect(Token);
+const decodeUserInfo = Schema.decodeUnknownEffect(UserInfo);
 
 /**
  * Signs members in through the instance's OAuth2 routes. Only the user's ID
@@ -21,9 +23,14 @@ export const FluxerOAuth = (web: WebConfig) =>
       const base = `${client.instance.endpoints.api_public}/v1/oauth2`;
       const redirectUri = `${web.publicUrl}/auth/callback`;
 
-      const call = <S extends Schema.Decoder<unknown>>(action: string, schema: S, url: string, init: RequestInit) =>
+      const call = <A, E>(
+        action: string,
+        decode: (input: unknown) => Effect.Effect<A, E>,
+        url: string,
+        init: RequestInit,
+      ) =>
         request(action, () => fetchJson(url, init)).pipe(
-          Effect.flatMap(Schema.decodeUnknownEffect(schema)),
+          Effect.flatMap(decode),
           Effect.mapError((cause) => (cause instanceof FluxerError ? cause : new FluxerError({ action, cause }))),
         );
 
@@ -40,7 +47,7 @@ export const FluxerOAuth = (web: WebConfig) =>
           })}`,
 
         identify: Effect.fn("OAuth.identify")(function* (code: string, codeVerifier: string) {
-          const { access_token } = yield* call("redeeming a sign-in code", Token, `${base}/token`, {
+          const { access_token } = yield* call("redeeming a sign-in code", decodeToken, `${base}/token`, {
             method: "POST",
             body: new URLSearchParams({
               grant_type: "authorization_code",
@@ -51,7 +58,7 @@ export const FluxerOAuth = (web: WebConfig) =>
               client_secret: Redacted.value(secret),
             }),
           });
-          const user = yield* call("fetching the signed-in user", UserInfo, `${base}/userinfo`, {
+          const user = yield* call("fetching the signed-in user", decodeUserInfo, `${base}/userinfo`, {
             headers: { Authorization: `Bearer ${access_token}` },
           });
           return user.id;

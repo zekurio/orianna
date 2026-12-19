@@ -1,16 +1,16 @@
 import { cdnEmojiURL, type Guild, type GuildChannel, Routes } from "@fluxerjs/core";
-import { Cause, Effect, Exit, Layer, Option, Predicate, Ref, Result, Schema } from "effect";
+import { Cache, Cause, Duration, Effect, Exit, Layer, Option, Predicate, Ref, Result } from "effect";
 import { Headers } from "effect/http";
 import { type Command, formatUsage, isGroup, mayRun, optionHelp, refuse, type UserError } from "../commands/command.ts";
 import { CommandList } from "../commands/router.ts";
-import { SOUNDBOARD_DEFAULTS } from "../config.ts";
+import { KARMA_DEFAULTS, SOUNDBOARD_DEFAULTS } from "../config.ts";
 import { type ParsedEmoji, parseEmoji } from "../emoji.ts";
 import { Fluxer, type FluxerError, logFailure, request, tagOf } from "../fluxer.ts";
 import { CurrentGuild } from "../guild.ts";
 import { Guilds } from "../guilds.ts";
 import { SCOREBOARD_SIZE } from "../karma/commands.ts";
 import { HOUR, Karma, KarmaGuild } from "../karma/karma.ts";
-import { currentKarma, disableKarma, setKarma } from "../karma/manage.ts";
+import { disableKarma, setKarma } from "../karma/manage.ts";
 import { millis, tagLogs } from "../log.ts";
 import { GuildAccess, PERMISSIONS } from "../permissions/rules.ts";
 import { Settings } from "../settings/settings.ts";
@@ -60,6 +60,10 @@ const PROBLEM = "The bot ran into a problem. Its log says what happened.";
 
 /** As many changes as `!settings log` shows. */
 const LOG_SIZE = 30;
+/** How long a guild's custom emoji list is reused across setup/soundboard RPCs. */
+const SERVER_EMOJI_TTL = Duration.seconds(30);
+/** Max guilds kept in the server emoji cache. */
+const SERVER_EMOJI_CACHE_CAPACITY = 256;
 
 /** Logs why `what` failed and hands the app nothing but {@link PROBLEM}. */
 const hide =
@@ -129,8 +133,8 @@ export const AuthenticationLive = Layer.effect(
 
     return (effect, { headers, payload }) =>
       Effect.gen(function* () {
-        const cookies = new Bun.CookieMap(Option.getOrElse(Headers.get(headers, "cookie"), () => ""));
-        const token = cookies.get(SESSION_COOKIE);
+        const cookieHeader = Option.getOrUndefined(Headers.get(headers, "cookie"));
+        const token = cookieHeader ? new Bun.CookieMap(cookieHeader).get(SESSION_COOKIE) : undefined;
         const userId = token ? yield* sessions.find(token) : undefined;
         if (!userId) return yield* new SignedOut();
 
@@ -150,7 +154,7 @@ export const AuthenticationLive = Layer.effect(
         if (!permissions) return yield* new NotMember();
         return yield* Effect.provideService(effect, CurrentMember, {
           userId,
-          guild: { id: guildId, admin: permissions.bypass !== null },
+          guild: { id: guildId, admin: permissions.bypass !== null, permissions },
         });
       });
   }),
@@ -158,18 +162,14 @@ export const AuthenticationLive = Layer.effect(
 
 /**
  * Logs each call by name, with its guild, what came of it and how long it
- * took. What went wrong in a call that failed is logged where it failed.
- *
- * The RPC server encodes the answer only after this, and an answer that
- * doesn't fit its schema would reach the app as a defect with nothing in the
- * log, so it's checked here, the way the server will encode it, and hidden
- * like any other failure.
+ * took. What went wrong in a call that failed is logged where it failed;
+ * `RpcServer` encodes the answer once after this and reports any encoding
+ * defect itself.
  */
 export const CallLogLive = Layer.succeed(CallLog, (effect, { rpc, payload }) => {
   const guildId = guildIdOf(payload);
   const call = guildId === undefined ? rpc._tag : `${rpc._tag} in guild ${guildId}`;
   return effect.pipe(
-    Effect.tap((answer) => encoderFor(rpc.successSchema)(answer).pipe(hide(`answering ${call}`))),
     Effect.exit,
     Effect.timed,
     Effect.flatMap(([duration, exit]) =>
@@ -178,18 +178,6 @@ export const CallLogLive = Layer.succeed(CallLog, (effect, { rpc, payload }) => 
     tagLogs("rpc"),
   );
 });
-
-const encoders = new WeakMap<Schema.Top, (answer: unknown) => Effect.Effect<unknown, Schema.SchemaError>>();
-
-/** Encodes an answer to JSON as the RPC server does. Our schemas need no services to encode. */
-function encoderFor(schema: Schema.Top) {
-  let encode = encoders.get(schema);
-  if (!encode) {
-    encode = Schema.encodeUnknownEffect(Schema.toCodecJson(schema as Schema.Codec<unknown, unknown>));
-    encoders.set(schema, encode);
-  }
-  return encode;
-}
 
 /** `ok`, the error the app gets, like `Refused`, or `failed`. */
 function outcomeOf(exit: Exit.Exit<unknown, unknown>): string {
@@ -212,19 +200,26 @@ export const HandlersLive = WebRpcs.toLayer(
     /** The picture of a custom emoji, null for a Unicode one. */
     const customEmojiUrl = (emoji: ParsedEmoji | undefined) =>
       emoji && /^\d+$/.test(emoji.key) ? emojiUrl(emoji.key, emoji.text.startsWith("<a:")) : null;
-    /** The guild's custom emoji, for the emoji pickers. */
-    const serverEmojis = (guildId: string) =>
-      request("listing emojis", () =>
-        client.rest.get<{ id: string; name: string; animated?: boolean }[]>(Routes.guildEmojis(guildId)),
-      ).pipe(
-        Effect.map((list) =>
-          list.map((e) => ({
-            text: `<${e.animated ? "a" : ""}:${e.name}:${e.id}>`,
-            name: e.name,
-            url: emojiUrl(e.id, e.animated === true),
-          })),
+    /** The guild's custom emoji, for the emoji pickers; cached briefly and deduped in-flight. */
+    const emojiCache = yield* Cache.makeWith(
+      (guildId: string) =>
+        request("listing emojis", () =>
+          client.rest.get<{ id: string; name: string; animated?: boolean }[]>(Routes.guildEmojis(guildId)),
+        ).pipe(
+          Effect.map((list) =>
+            list.map((e) => ({
+              text: `<${e.animated ? "a" : ""}:${e.name}:${e.id}>`,
+              name: e.name,
+              url: emojiUrl(e.id, e.animated === true),
+            })),
+          ),
         ),
-      );
+      {
+        capacity: SERVER_EMOJI_CACHE_CAPACITY,
+        timeToLive: (exit) => (Exit.isSuccess(exit) ? SERVER_EMOJI_TTL : Duration.zero),
+      },
+    );
+    const serverEmojis = (guildId: string) => Cache.get(emojiCache, guildId);
 
     /** Runs a call about a guild with the guild's services. */
     const inGuild = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
@@ -246,7 +241,7 @@ export const HandlersLive = WebRpcs.toLayer(
     const member = Effect.gen(function* () {
       const { userId, guild } = yield* CurrentMember;
       if (!guild) return yield* Effect.die(new Error("a call about a guild came without its guildId"));
-      return { userId, guildId: guild.id, admin: guild.admin };
+      return { userId, guildId: guild.id, admin: guild.admin, permissions: guild.permissions };
     });
 
     /** Refuses members who may not change the bot settings, as `!settings` does. */
@@ -268,8 +263,8 @@ export const HandlersLive = WebRpcs.toLayer(
 
     /** Refuses members without `karma.config`. */
     const mayConfigKarma = Effect.gen(function* () {
-      const { userId } = yield* member;
-      if (!(yield* (yield* GuildAccess).can(userId, "karma.config"))) {
+      const { userId, permissions } = yield* member;
+      if (!permissions.has("karma.config")) {
         return yield* new Refused({ message: "Changing karma takes the karma.config permission." });
       }
       return userId;
@@ -374,18 +369,24 @@ export const HandlersLive = WebRpcs.toLayer(
       session: () =>
         Effect.gen(function* () {
           const { userId } = yield* CurrentMember;
-          const user = yield* request("fetching a user", () => client.users.fetch(userId));
-          const shared = yield* Effect.forEach(
-            yield* guilds.ids,
-            (guildId) =>
-              sharedGuild(userId, guildId).pipe(
-                Effect.catch((err) =>
-                  Effect.logWarning(`guild ${guildId}: couldn't check membership: ${err.message}`).pipe(
-                    Effect.as(undefined),
+          const guildIds = yield* guilds.ids;
+          const [user, shared] = yield* Effect.all(
+            [
+              request("fetching a user", () => client.users.fetch(userId)),
+              Effect.forEach(
+                guildIds,
+                (guildId) =>
+                  sharedGuild(userId, guildId).pipe(
+                    Effect.catch((err) =>
+                      Effect.logWarning(`guild ${guildId}: couldn't check membership: ${err.message}`).pipe(
+                        Effect.as(undefined),
+                      ),
+                    ),
                   ),
-                ),
+                { concurrency: 4 },
               ),
-            { concurrency: 4 },
+            ],
+            { concurrency: "unbounded" },
           );
           return {
             guilds: shared
@@ -407,16 +408,23 @@ export const HandlersLive = WebRpcs.toLayer(
             yield* mayAdmin;
             const { id: guildId } = yield* CurrentGuild;
             const fluxerGuild = yield* request("fetching the guild", () => client.guilds.resolve(guildId));
-            const roles = yield* request("fetching roles", () => fluxerGuild.fetchRoles());
-            const channels = yield* request("listing channels", () => fluxerGuild.fetchChannels());
+            const [roles, channels, emojis, settings] = yield* Effect.all(
+              [
+                request("fetching roles", () => fluxerGuild.fetchRoles()),
+                request("listing channels", () => fluxerGuild.fetchChannels()),
+                serverEmojis(guildId),
+                Settings.current,
+              ],
+              { concurrency: "unbounded" },
+            );
             return {
-              settings: yield* Settings.current,
+              settings,
               channels: textChannels(channels),
               roles: roles
                 .filter((r) => r.id !== guildId)
                 .sort((a, b) => b.position - a.position)
                 .map(({ id, name, color }) => ({ id, name, color })),
-              emojis: yield* serverEmojis(guildId),
+              emojis,
               permissions: [...PERMISSIONS],
             };
           }),
@@ -474,52 +482,49 @@ export const HandlersLive = WebRpcs.toLayer(
         ).pipe(answer("loading the settings log")),
 
       commands: () =>
-        inGuild(
-          Effect.gen(function* () {
-            const { userId, guildId } = yield* member;
-            const permissions = yield* (yield* GuildAccess).permissionsOf(userId);
-            const info = (path: string, c: Command): CommandInfo => ({
-              name: path,
-              description: c.description,
-              details: c.details ?? null,
-              usage: formatUsage(c.options),
-              options: optionHelp(c.options),
-              permission: c.permission ?? null,
-              adminOnly: c.adminOnly === true,
-            });
-            const general: CommandInfo[] = [];
-            // By title. A group and the commands that name it as their section share one.
-            const features = new Map<string, CommandInfo[]>();
-            const feature = (title: string) => {
-              let commands = features.get(title);
-              if (!commands) features.set(title, (commands = []));
-              return commands;
-            };
-            const entries = (yield* Ref.get(commandList)).get(guildId) ?? new Map();
-            for (const entry of entries.values()) {
-              if (!isGroup(entry)) {
-                if (!mayRun(entry, permissions)) continue;
-                (entry.section === undefined ? general : feature(entry.section)).push(info(entry.name, entry));
-                continue;
-              }
-              const commands = [
-                ...(entry.default && mayRun(entry.default, permissions) ? [info(entry.name, entry.default)] : []),
-                ...entry.subcommands.filter((c) => mayRun(c, permissions)).map((c) => info(`${entry.name} ${c.name}`, c)),
-              ];
-              if (commands.length === 0) continue;
-              feature(entry.name[0]!.toUpperCase() + entry.name.slice(1)).push(...commands);
+        Effect.gen(function* () {
+          const { guildId, permissions } = yield* member;
+          const info = (path: string, c: Command): CommandInfo => ({
+            name: path,
+            description: c.description,
+            details: c.details ?? null,
+            usage: formatUsage(c.options),
+            options: optionHelp(c.options),
+            permission: c.permission ?? null,
+            adminOnly: c.adminOnly === true,
+          });
+          const general: CommandInfo[] = [];
+          // By title. A group and the commands that name it as their section share one.
+          const features = new Map<string, CommandInfo[]>();
+          const feature = (title: string) => {
+            let commands = features.get(title);
+            if (!commands) features.set(title, (commands = []));
+            return commands;
+          };
+          const entries = (yield* Ref.get(commandList)).get(guildId) ?? new Map();
+          for (const entry of entries.values()) {
+            if (!isGroup(entry)) {
+              if (!mayRun(entry, permissions)) continue;
+              (entry.section === undefined ? general : feature(entry.section)).push(info(entry.name, entry));
+              continue;
             }
-            // General first, then the features by name, then the ones only admins
-            // may run anything in, like the settings.
-            const adminOnly = (s: { commands: readonly CommandInfo[] }) => s.commands.every((c) => c.adminOnly);
-            const sections: CommandSection[] = [...features]
-              .map(([title, commands]) => ({ title, commands }))
-              .sort((a, b) => Number(adminOnly(a)) - Number(adminOnly(b)) || a.title.localeCompare(b.title));
-            return [{ title: "General", commands: general }, ...sections].filter(
-              (s) => s.commands.length > 0,
-            );
-          }),
-        ).pipe(hide("listing the commands")),
+            const commands = [
+              ...(entry.default && mayRun(entry.default, permissions) ? [info(entry.name, entry.default)] : []),
+              ...entry.subcommands.filter((c) => mayRun(c, permissions)).map((c) => info(`${entry.name} ${c.name}`, c)),
+            ];
+            if (commands.length === 0) continue;
+            feature(entry.name[0]!.toUpperCase() + entry.name.slice(1)).push(...commands);
+          }
+          // General first, then the features by name, then the ones only admins
+          // may run anything in, like the settings.
+          const adminOnly = (s: { commands: readonly CommandInfo[] }) => s.commands.every((c) => c.adminOnly);
+          const sections: CommandSection[] = [...features]
+            .map(([title, commands]) => ({ title, commands }))
+            .sort((a, b) => Number(adminOnly(a)) - Number(adminOnly(b)) || a.title.localeCompare(b.title));
+          return [{ title: "General", commands: general }, ...sections].filter(
+            (s) => s.commands.length > 0,
+          );
+        }).pipe(hide("listing the commands")),
 
       unicodeEmoji: () => Effect.sync(unicodeEmoji).pipe(hide("listing the emoji")),
 
@@ -567,19 +572,29 @@ export const HandlersLive = WebRpcs.toLayer(
           Effect.gen(function* () {
             yield* mayConfigKarma;
             const { id: guildId } = yield* CurrentGuild;
+            const settings = yield* Settings.current;
+            const config = settings.karma ?? KARMA_DEFAULTS;
+            const karmaGuild = yield* KarmaGuild;
             const fluxerGuild = yield* request("fetching the guild", () => client.guilds.resolve(guildId));
-            const roles = yield* request("fetching roles", () => fluxerGuild.fetchRoles());
-            const config = yield* currentKarma;
-            const blocked = yield* (yield* KarmaGuild).members(config.blocklist);
+            const [roles, blocked, emojis] = yield* Effect.all(
+              [
+                request("fetching roles", () => fluxerGuild.fetchRoles()),
+                config.blocklist.length > 0
+                  ? karmaGuild.members(config.blocklist)
+                  : Effect.succeed(new Map<string, { readonly name: string }>()),
+                serverEmojis(guildId),
+              ],
+              { concurrency: "unbounded" },
+            );
             return {
-              on: (yield* Settings.current).karma !== undefined,
+              on: settings.karma !== undefined,
               config,
               blocked: Object.fromEntries([...blocked].map(([id, { name }]) => [id, name])),
               roles: roles
                 .filter((r) => r.id !== guildId)
                 .sort((a, b) => b.position - a.position)
                 .map(({ id, name }) => ({ id, name })),
-              emojis: yield* serverEmojis(guildId),
+              emojis,
             };
           }),
         ).pipe(answer("loading the karma settings")),
@@ -603,14 +618,18 @@ export const HandlersLive = WebRpcs.toLayer(
       soundboard: () =>
         inSoundboard(
           Effect.gen(function* () {
-            const { userId, guildId } = yield* member;
+            const { userId, guildId, permissions } = yield* member;
             const config = (yield* Settings.current).soundboard;
-            const permissions = yield* (yield* GuildAccess).permissionsOf(userId);
             const canAdd = permissions.has("soundboard.add");
             const canManage = permissions.has("soundboard.manage");
             const sounds = config ? yield* (yield* Sounds).list : [];
-            const adders = yield* addersOf(sounds);
-            const emojis = canAdd || canManage ? yield* serverEmojis(guildId) : [];
+            const [adders, emojis] = yield* Effect.all(
+              [
+                sounds.length > 0 ? addersOf(sounds) : Effect.succeed(new Map<string, { readonly name: string }>()),
+                canAdd || canManage ? serverEmojis(guildId) : Effect.succeed([]),
+              ],
+              { concurrency: "unbounded" },
+            );
             const soundboard: Soundboard = {
               on: config !== undefined,
               config: config ?? SOUNDBOARD_DEFAULTS,
@@ -648,18 +667,18 @@ export const HandlersLive = WebRpcs.toLayer(
       playSound: ({ id }) =>
         inSoundboard(
           Effect.gen(function* () {
-            const { userId } = yield* member;
+            const { userId, permissions } = yield* member;
             const sound = yield* (yield* Sounds).byId(id);
             if (!sound) return yield* refuse("There's no such sound.");
-            yield* playSound(userId, sound);
+            yield* playSound(userId, sound, permissions);
           }),
         ).pipe(answer("playing a sound")),
 
       previewSound: ({ file }) =>
         inSoundboard(
           Effect.gen(function* () {
-            const { userId } = yield* member;
-            return yield* previewSound(userId, file).pipe(
+            const { userId, permissions } = yield* member;
+            return yield* previewSound(userId, file, permissions).pipe(
               Effect.catchTag("SoundProblem", (err) => Effect.fail(soundRejected(err))),
             );
           }),
@@ -668,19 +687,23 @@ export const HandlersLive = WebRpcs.toLayer(
       addSound: ({ name, emoji, file, startMs, endMs, volume, fadeInMs, fadeOutMs, trimSilence, normalize }) =>
         inSoundboard(
           Effect.gen(function* () {
-            const { userId } = yield* member;
-            const { sound } = yield* addSound(userId, {
-              name,
-              emoji,
-              file,
-              startMs,
-              endMs,
-              volume,
-              fadeInMs,
-              fadeOutMs,
-              trimSilence,
-              normalize,
-            }).pipe(Effect.catchTag("SoundProblem", (err) => Effect.fail(soundRejected(err))));
+            const { userId, permissions } = yield* member;
+            const { sound } = yield* addSound(
+              userId,
+              {
+                name,
+                emoji,
+                file,
+                startMs,
+                endMs,
+                volume,
+                fadeInMs,
+                fadeOutMs,
+                trimSilence,
+                normalize,
+              },
+              permissions,
+            ).pipe(Effect.catchTag("SoundProblem", (err) => Effect.fail(soundRejected(err))));
             // They may change what they just added.
             return soundInfo(sound, yield* addersOf([sound]), true);
           }),
@@ -689,8 +712,8 @@ export const HandlersLive = WebRpcs.toLayer(
       editSound: ({ id, name, emoji, audio: audioEdit }) =>
         inSoundboard(
           Effect.gen(function* () {
-            const { userId } = yield* member;
-            const sound = yield* editSound(userId, id, { name, emoji, audio: audioEdit }).pipe(
+            const { userId, permissions } = yield* member;
+            const sound = yield* editSound(userId, id, { name, emoji, audio: audioEdit }, permissions).pipe(
               Effect.catchTag("SoundProblem", (err) => Effect.fail(soundRejected(err))),
             );
             // It's theirs or they manage the soundboard, or they couldn't have changed it.
@@ -701,16 +724,16 @@ export const HandlersLive = WebRpcs.toLayer(
       removeSound: ({ id }) =>
         inSoundboard(
           Effect.gen(function* () {
-            const { userId } = yield* member;
-            yield* removeSound(userId, id);
+            const { userId, permissions } = yield* member;
+            yield* removeSound(userId, id, permissions);
           }),
         ).pipe(answer("removing a sound")),
 
       setSoundboard: ({ soundboard: config }) =>
         inSoundboard(
           Effect.gen(function* () {
-            const { userId } = yield* member;
-            yield* setSoundboard(config, userId).pipe(
+            const { userId, permissions } = yield* member;
+            yield* setSoundboard(config, userId, permissions).pipe(
               Effect.catchTag("InvalidSettings", (err) => Effect.fail(rejected(err))),
             );
           }),
@@ -719,8 +742,8 @@ export const HandlersLive = WebRpcs.toLayer(
       disableSoundboard: () =>
         inSoundboard(
           Effect.gen(function* () {
-            const { userId } = yield* member;
-            yield* disableSoundboard(userId);
+            const { userId, permissions } = yield* member;
+            yield* disableSoundboard(userId, permissions);
           }),
         ).pipe(answer("disabling the soundboard")),
     };

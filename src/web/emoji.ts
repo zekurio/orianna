@@ -6,10 +6,12 @@ import type { EmojiCategory } from "./rpc.ts";
 // with the JoyPixels shortcodes, like `:star:` and `:grinning:`, which
 // Emojibase has too. The list is made from Emojibase's when the bot is built.
 
-/** As one string, which takes a fraction of the memory the objects would. */
+/** As one string until the first picker asks, then parsed once and kept. */
 const LIST = emojiList();
 
-/** Read for each picker that asks, which is rare, rather than kept around. */
-export function unicodeEmoji(): EmojiCategory[] {
-  return JSON.parse(LIST);
+let cached: readonly EmojiCategory[] | undefined;
+
+/** Parsed lazily on first call so repeated requests don't re-parse the list. */
+export function unicodeEmoji(): readonly EmojiCategory[] {
+  return (cached ??= JSON.parse(LIST) as readonly EmojiCategory[]);
 }

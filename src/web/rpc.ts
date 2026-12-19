@@ -1,5 +1,6 @@
 import { Context, Schema } from "effect";
 import { Rpc, RpcGroup, RpcMiddleware } from "effect/rpc";
+import type { MemberPermissions } from "../permissions/rules.ts";
 
 // The calls the app makes to the bot. handlers.ts implements them and
 // app/api.ts calls them, both from these schemas, so the two sides agree on
@@ -22,6 +23,8 @@ export class CurrentMember extends Context.Service<
           readonly id: string;
           /** The guild owner or a member with Administrator. */
           readonly admin: boolean;
+          /** Computed once during authentication; server-only and never serialized. */
+          readonly permissions: MemberPermissions;
         }
       | undefined;
   }

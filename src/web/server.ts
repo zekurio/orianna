@@ -260,18 +260,27 @@ const serve = (web: WebConfig) =>
   );
 
 /**
- * An answer of a call, gzipped when it's long enough for that to pay, like
- * every emoji there is for the picker. The app makes each call on its own, so
- * waiting for the whole answer holds up nothing.
+ * An answer of a call, gzipped at level 1 when it's long enough and actually
+ * shrinks (skipping incompressible payloads like base64 audio). The app makes
+ * each call on its own, so waiting for the whole answer holds up nothing.
  */
 async function compressed(req: Request, res: Response): Promise<Response> {
-  if (!/\bgzip\b/.test(req.headers.get("accept-encoding") ?? "")) return res;
-  const body = await res.bytes();
-  if (body.byteLength < 1024) return new Response(body, res);
+  if (
+    !res.body ||
+    res.headers.has("content-encoding") ||
+    !/\bgzip\b/i.test(req.headers.get("accept-encoding") ?? "")
+  ) {
+    return res;
+  }
+  const raw = await res.bytes();
+  if (raw.byteLength < 1024) return new Response(raw, res);
+  const gzipped = Bun.gzipSync(raw, { level: 1 });
+  if (gzipped.byteLength >= raw.byteLength) return new Response(raw, res);
   const headers = new Headers(res.headers);
+  headers.delete("Content-Length");
   headers.set("Content-Encoding", "gzip");
-  headers.set("Vary", "Accept-Encoding");
-  return new Response(Bun.gzipSync(body), { status: res.status, headers });
+  if (!/\baccept-encoding\b/i.test(headers.get("Vary") ?? "")) headers.append("Vary", "Accept-Encoding");
+  return new Response(gzipped, { status: res.status, headers });
 }
 
 function redirect(location: string): Response {
