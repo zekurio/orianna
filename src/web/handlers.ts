@@ -1,13 +1,12 @@
-import { cdnEmojiURL, type Guild, type GuildChannel, Routes } from "@fluxerjs/core";
-import { Cache, Cause, Duration, Effect, Exit, Layer, Option, Predicate, Ref, Result } from "effect";
-import { Headers } from "effect/http";
+import { cdnEmojiURL, type Guild, type GuildChannel, type GuildMember, Routes } from "@fluxerjs/core";
+import { Cache, Cause, Context, Duration, Effect, Exit, Layer, Option, Predicate, Ref, Result } from "effect";
 import { type Command, formatUsage, isGroup, mayRun, optionHelp, refuse, type UserError } from "../commands/command.ts";
 import { CommandList } from "../commands/router.ts";
 import { AppConfig, KARMA_DEFAULTS, SOUNDBOARD_DEFAULTS } from "../config.ts";
 import { type ParsedEmoji, parseEmoji } from "../emoji.ts";
 import { Fluxer, type FluxerError, logFailure, request, tagOf } from "../fluxer.ts";
 import { CurrentGuild } from "../guild.ts";
-import { Guilds } from "../guilds.ts";
+import { Guilds, type GuildServices } from "../guilds.ts";
 import { SCOREBOARD_SIZE } from "../karma/commands.ts";
 import { HOUR, Karma, KarmaGuild, type KarmaMember } from "../karma/karma.ts";
 import { disableKarma, setKarma } from "../karma/manage.ts";
@@ -58,6 +57,8 @@ const PROBLEM = "The bot ran into a problem. Its log says what happened.";
 
 /** As many changes as `!settings log` shows. */
 const LOG_SIZE = 30;
+/** How many emoji {@link emojiInfo} remembers before it starts over. */
+const EMOJI_INFO_CACHE_SIZE = 512;
 /** How long a guild's custom emoji list is reused across setup/soundboard RPCs. */
 const SERVER_EMOJI_TTL = Duration.seconds(30);
 /** Max guilds kept in the server emoji cache. */
@@ -151,6 +152,12 @@ export function cookieValue(header: string | null | undefined, name: string): st
   return undefined;
 }
 
+const OWNER = new MemberPermissions("owner", []);
+const ADMINISTRATOR = new MemberPermissions("administrator", []);
+const NOT_CACHED = Effect.succeed(undefined);
+const SUCCEED_OWNER = Effect.succeed(OWNER);
+const SUCCEED_ADMINISTRATOR = Effect.succeed(ADMINISTRATOR);
+
 /**
  * Computes a member's permissions synchronously when both guild and member are
  * hydrated in the gateway cache, matching `FluxerGuildAccess.permissionsOf`
@@ -159,18 +166,23 @@ export function cookieValue(header: string | null | undefined, name: string): st
 function cachedPermissionsOf<R>(
   guild: Guild | undefined,
   userId: string,
-  settings: () => Effect.Effect<{ readonly permissions: Parameters<typeof ruleSets>[0] }, never, R>,
+  settings: Effect.Effect<{ readonly permissions: Parameters<typeof ruleSets>[0] }, never, R>,
 ): Effect.Effect<MemberPermissions | undefined, never, R> {
-  if (!guild || guild.partial) return Effect.succeed(undefined);
-  if (guild.ownerId === userId) return Effect.succeed(new MemberPermissions("owner", []));
+  if (!guild || guild.partial) return NOT_CACHED;
+  if (guild.ownerId === userId) return SUCCEED_OWNER;
   const member = guild.members.get(userId);
-  if (!member || member.user.partial) return Effect.succeed(undefined);
-  if (member.permissions.has("Administrator")) return Effect.succeed(new MemberPermissions("administrator", []));
-  const position = (id: string) => guild.roles.get(id)?.position ?? 0;
-  const roleIds = member.roles.roleIds.filter((id) => id !== guild.id).sort((a, b) => position(a) - position(b));
-  const manageExpressions = member.permissions.has("ManageExpressions");
-  return Effect.map(settings(), ({ permissions }) =>
-    new MemberPermissions(null, ruleSets(permissions, { roleIds, manageExpressions })),
+  if (!member || member.user.partial) return NOT_CACHED;
+  // fluxer.js works the permissions out from the roles on every read.
+  const permissions = member.permissions;
+  if (permissions.has("Administrator")) return SUCCEED_ADMINISTRATOR;
+  const manageExpressions = permissions.has("ManageExpressions");
+  const roles = guild.roles;
+  const roleIds = member.roles.roleIds.filter((id) => id !== guild.id);
+  if (roleIds.length > 1) {
+    roleIds.sort((a, b) => (roles.get(a)?.position ?? 0) - (roles.get(b)?.position ?? 0));
+  }
+  return Effect.map(settings, (settings) =>
+    new MemberPermissions(null, ruleSets(settings.permissions, { roleIds, manageExpressions })),
   );
 }
 
@@ -185,39 +197,55 @@ export const AuthenticationLive = Layer.effect(
     const sessions = yield* Sessions;
     const guilds = yield* Guilds;
 
-    return (effect, { headers, payload }) =>
-      Effect.gen(function* () {
-        const cookieHeader = Option.getOrUndefined(Headers.get(headers, "cookie"));
-        const token = cookieValue(cookieHeader, SESSION_COOKIE);
-        const userId = token ? yield* sessions.find(token) : undefined;
-        if (!userId) return yield* new SignedOut();
+    const signedOut = Effect.fail(new SignedOut());
+    const notMember = Effect.fail(new NotMember());
+
+    /** The member's permissions in the guild, undefined when they aren't in it. */
+    const permissionsIn = (userId: string, guildId: string, context: Context.Context<GuildServices>) =>
+      Effect.flatMap(
+        cachedPermissionsOf(client.guilds.get(guildId), userId, Context.get(context, Settings).get),
+        (cached): Effect.Effect<MemberPermissions | undefined, FluxerError> =>
+          cached
+            ? Effect.succeed(cached)
+            : Context.get(context, GuildAccess)
+                .permissionsOf(userId)
+                .pipe(Effect.catchTag("UserError", () => NOT_CACHED)),
+      );
+
+    return (effect, { headers, payload }) => {
+      // Headers keep their names in lowercase.
+      const token = cookieValue(headers.cookie, SESSION_COOKIE);
+      if (!token) return signedOut;
+      return Effect.flatMap(sessions.find(token), (userId) => {
+        if (!userId) return signedOut;
 
         const guildId = guildIdOf(payload);
-        if (guildId === undefined) return yield* Effect.provideService(effect, CurrentMember, { userId, guild: undefined });
+        if (guildId === undefined) return Effect.provideService(effect, CurrentMember, { userId, guild: undefined });
 
-        if (!client.guilds.has(guildId)) return yield* new NotMember();
-        const checked = yield* guilds.context(guildId).pipe(
+        if (!client.guilds.has(guildId)) return notMember;
+        return guilds.context(guildId).pipe(
           Effect.flatMap((context) =>
-            Effect.gen(function* () {
-              const cached = yield* cachedPermissionsOf(client.guilds.get(guildId), userId, () => Settings.current);
-              const permissions = cached ?? (yield* (yield* GuildAccess).permissionsOf(userId));
-              return { context, permissions };
-            }).pipe(Effect.provideContext(context)),
+            Effect.map(permissionsIn(userId, guildId, context), (permissions) =>
+              permissions ? { context, permissions } : undefined,
+            ),
           ),
-          Effect.catchTag("UserError", () => Effect.succeed(undefined)),
           hide("checking who's signed in"),
+          Effect.flatMap((checked) =>
+            checked
+              ? Effect.provideService(effect, CurrentMember, {
+                  userId,
+                  guild: {
+                    id: guildId,
+                    admin: checked.permissions.bypass !== null,
+                    permissions: checked.permissions,
+                    context: checked.context,
+                  },
+                })
+              : notMember,
+          ),
         );
-        if (!checked) return yield* new NotMember();
-        return yield* Effect.provideService(effect, CurrentMember, {
-          userId,
-          guild: {
-            id: guildId,
-            admin: checked.permissions.bypass !== null,
-            permissions: checked.permissions,
-            context: checked.context,
-          },
-        });
       });
+    };
   }),
 );
 
@@ -321,6 +349,20 @@ export const HandlersLive = WebRpcs.toLayer(
         : request("listing channels", () => fluxerGuild.fetchChannels());
 
     /**
+     * Members' pictures, until they change one. Working one out is a BigInt
+     * division for members without a picture, and the scoreboard and the
+     * soundboard ask for the same ones on every call.
+     */
+    const avatars = new WeakMap<GuildMember, { member: string | null; user: string | null; url: string }>();
+    const avatarOf = (member: GuildMember): string => {
+      const known = avatars.get(member);
+      if (known && known.member === member.avatar && known.user === member.user.avatar) return known.url;
+      const url = member.displayAvatarURL({ size: 64 });
+      avatars.set(member, { member: member.avatar, user: member.user.avatar, url });
+      return url;
+    };
+
+    /**
      * Resolves guild members from the local gateway cache synchronously and
      * only calls `KarmaGuild.members` for IDs not cached (or partial).
      */
@@ -332,7 +374,7 @@ export const HandlersLive = WebRpcs.toLayer(
         if (found.has(id)) continue;
         const cached = g?.members.get(id);
         if (cached && !cached.user.partial) {
-          found.set(id, { name: cached.displayName, avatarUrl: cached.displayAvatarURL({ size: 64 }) });
+          found.set(id, { name: cached.displayName, avatarUrl: avatarOf(cached) });
         } else {
           (missing ??= []).push(id);
         }
@@ -354,7 +396,8 @@ export const HandlersLive = WebRpcs.toLayer(
         description: c.description,
         details: c.details ?? null,
         usage: formatUsage(c.options),
-        options: optionHelp(c.options),
+        // In the order CommandInfo lists the fields, since it goes out as it is.
+        options: optionHelp(c.options).map(({ name, description, usage }) => ({ name, description, usage })),
         permission: c.permission ?? null,
         adminOnly: c.adminOnly === true,
       };
@@ -362,27 +405,41 @@ export const HandlersLive = WebRpcs.toLayer(
       return built;
     };
 
+    const currentMember = Effect.service(CurrentMember);
+    const noGuild = () => Effect.die(new Error("a call about a guild came without its guildId"));
+
     /** Runs a call about a guild with the guild's services. */
     const inGuild = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-      Effect.gen(function* () {
-        const { guild } = yield* CurrentMember;
-        if (!guild) return yield* Effect.die(new Error("a call about a guild came without its guildId"));
-        return yield* effect.pipe(Effect.provideContext(guild.context));
-      });
+      Effect.flatMap(currentMember, ({ guild }) =>
+        guild ? Effect.provideContext(effect, guild.context) : noGuild(),
+      );
 
-    /**
-     * Runs a soundboard call with the guild's services, and with voice and
-     * audio, which the bot shares between guilds.
-     */
+    /** Each guild's services with voice and audio, which the bot shares between guilds. */
+    const soundboardContexts = new WeakMap<
+      Context.Context<GuildServices>,
+      Context.Context<GuildServices | Voice | Audio>
+    >();
+    const soundboardContext = (context: Context.Context<GuildServices>) => {
+      let found = soundboardContexts.get(context);
+      if (!found) {
+        found = Context.add(Context.add(context, Voice, voice), Audio, audio);
+        soundboardContexts.set(context, found);
+      }
+      return found;
+    };
+
+    /** Runs a soundboard call with the guild's services, and with voice and audio. */
     const inSoundboard = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-      inGuild(effect.pipe(Effect.provideService(Voice, voice), Effect.provideService(Audio, audio)));
+      Effect.flatMap(currentMember, ({ guild }) =>
+        guild ? Effect.provideContext(effect, soundboardContext(guild.context)) : noGuild(),
+      );
 
     /** The member and the guild a call is about. */
-    const member = Effect.gen(function* () {
-      const { userId, guild } = yield* CurrentMember;
-      if (!guild) return yield* Effect.die(new Error("a call about a guild came without its guildId"));
-      return { userId, guildId: guild.id, admin: guild.admin, permissions: guild.permissions };
-    });
+    const member = Effect.flatMap(currentMember, ({ userId, guild }) =>
+      guild
+        ? Effect.succeed({ userId, guildId: guild.id, admin: guild.admin, permissions: guild.permissions })
+        : noGuild(),
+    );
 
     /** Refuses members who may not change the bot settings, as `!settings` does. */
     const mayAdmin = Effect.gen(function* () {
@@ -410,10 +467,17 @@ export const HandlersLive = WebRpcs.toLayer(
       return userId;
     });
 
+    /** Emoji the app was sent, which the same sounds and karma settings send again and again. */
+    const emojiInfos = new Map<string, EmojiInfo>();
     /** An emoji from the settings, as the app draws it. */
     const emojiInfo = (text: string): EmojiInfo => {
+      let info = emojiInfos.get(text);
+      if (info) return info;
       const emoji = parseEmoji(text);
-      return { emoji: emoji?.text ?? text, url: customEmojiUrl(emoji) };
+      info = { emoji: emoji?.text ?? text, url: customEmojiUrl(emoji) };
+      if (emojiInfos.size >= EMOJI_INFO_CACHE_SIZE) emojiInfos.clear();
+      emojiInfos.set(text, info);
+      return info;
     };
 
     /** The members who added these sounds and are still in the server, by ID. */
@@ -451,7 +515,7 @@ export const HandlersLive = WebRpcs.toLayer(
     const guildInfo = (userId: string, guildId: string) =>
       Effect.gen(function* () {
         const guild = yield* resolveGuild(guildId);
-        const cachedPerms = yield* cachedPermissionsOf(guild, userId, () => Settings.current);
+        const cachedPerms = yield* cachedPermissionsOf(guild, userId, Settings.current);
         const permissions = cachedPerms ?? (yield* (yield* GuildAccess).permissionsOf(userId));
         const { prefix } = yield* Settings.current;
         const info: GuildInfo = {
@@ -475,7 +539,11 @@ export const HandlersLive = WebRpcs.toLayer(
       for (let i = 0; i < rows.length; i++) {
         const row = rows[i]!;
         const found = members.get(row.userId);
-        if (found) entries.push({ ...row, ...found });
+        // In the order KarmaEntry lists the fields, since it goes out as it is.
+        if (found) {
+          const { rank, userId, value } = row;
+          entries.push({ rank, userId, name: found.name, avatarUrl: found.avatarUrl, value });
+        }
       }
       return entries;
     });
@@ -560,9 +628,12 @@ export const HandlersLive = WebRpcs.toLayer(
             yield* mayAdmin;
             const { id: guildId } = yield* CurrentGuild;
             const fluxerGuild = yield* resolveGuild(guildId);
+            // Side by side only when the roles and channels have to be fetched;
+            // otherwise the emoji are the only thing that may wait.
+            const live = !fluxerGuild.partial && fluxerGuild.roles.size > 0 && fluxerGuild.channels.size > 0;
             const [roles, channels, emojis, settings] = yield* Effect.all(
               [guildRoles(fluxerGuild), guildChannels(fluxerGuild), serverEmojis(guildId), Settings.current],
-              { concurrency: "unbounded" },
+              { concurrency: live ? 1 : "unbounded" },
             );
             return {
               settings,
@@ -775,13 +846,16 @@ export const HandlersLive = WebRpcs.toLayer(
             const canAdd = permissions.has("soundboard.add");
             const canManage = permissions.has("soundboard.manage");
             const sounds = config ? yield* (yield* Sounds).list : [];
-            const [adders, emojis] = yield* Effect.all(
-              [
-                sounds.length > 0 ? addersOf(guildId, sounds) : Effect.succeed(new Map<string, { readonly name: string }>()),
-                canAdd || canManage ? serverEmojis(guildId) : Effect.succeed([]),
-              ],
-              { concurrency: "unbounded" },
-            );
+            const needAdders = sounds.length > 0;
+            const needEmojis = canAdd || canManage;
+            // Only both together are worth running side by side.
+            const [adders, emojis] =
+              needAdders && needEmojis
+                ? yield* Effect.all([addersOf(guildId, sounds), serverEmojis(guildId)], { concurrency: "unbounded" })
+                : [
+                    needAdders ? yield* addersOf(guildId, sounds) : new Map<string, { readonly name: string }>(),
+                    needEmojis ? yield* serverEmojis(guildId) : [],
+                  ];
             const soundboard: Soundboard = {
               on: config !== undefined,
               config: config ?? SOUNDBOARD_DEFAULTS,

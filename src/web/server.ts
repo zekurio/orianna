@@ -1,5 +1,5 @@
 import type { BunRequest, Server } from "bun";
-import { Context, Duration, Effect, FiberSet, Layer, Option, Result } from "effect";
+import { Bytes, Context, Duration, Effect, FiberSet, Layer, Result, Stream } from "effect";
 import { Headers as HttpHeaders, HttpEffect, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { RpcSerialization, RpcServer } from "effect/rpc";
 import { AppConfig, ConfigError, type LogLevelName, type WebConfig } from "../config.ts";
@@ -195,16 +195,25 @@ const serve = (web: WebConfig, logLevel: LogLevelName) =>
       // Requests still running when the bot stops are interrupted.
       const run = yield* FiberSet.makeRuntimePromise<Services>();
       // A call that dies fails on its own instead of taking the connection's other calls with it.
-      // Compress Uint8Array RPC bodies in-place inside the HTTP effect so the
-      // handler runs in one Effect fiber without copying Response bytes back out.
-      const rpcEffect = (yield* RpcServer.toHttpEffect(WebRpcs, {
+      const rpcCalls = yield* RpcServer.toHttpEffect(WebRpcs, {
         disableFatalDefects: true,
         disableTracing: true,
-      })).pipe(
-        Effect.flatMap((res) =>
-          Effect.map(HttpServerRequest.HttpServerRequest, (req) => compressHttpResponse(req, res)),
-        ),
-      );
+      });
+      // The calls read no header but the cookie, so that's the only one they
+      // get. With all of them, HttpServerRequest would copy every header the
+      // browser sent, and RpcServer would copy them again into each call.
+      // The answer is compressed here too, before it becomes a Response.
+      const rpcEffect = Effect.flatMap(HttpServerRequest.HttpServerRequest, (req) => {
+        const { headers } = req.source as Request;
+        const cookie = headers.get("cookie");
+        return rpcCalls.pipe(
+          Effect.provideService(
+            HttpServerRequest.HttpServerRequest,
+            req.modify({ headers: cookie === null ? HttpHeaders.empty : HttpHeaders.fromRecordUnsafe({ cookie }) }),
+          ),
+          Effect.flatMap((res) => gzipResponse(headers.get("accept-encoding"), res)),
+        );
+      });
       const rpc = HttpEffect.toWebHandler(rpcEffect);
       const secure = web.publicUrl.startsWith("https:");
       const debugHttp = levelEnabled(logLevel, "Debug");
@@ -366,28 +375,20 @@ const serve = (web: WebConfig, logLevel: LogLevelName) =>
       const rpcHandler = debugHttp
         ? route(
             "answering the app",
-            sameOrigin((req) => Effect.promise(() => rpc(req).then((res) => compressed(req, res)))),
+            sameOrigin((req) => Effect.promise(() => rpc(req))),
             "Debug",
           )
         : (req: BunRequest): Promise<Response> => {
             if (req.headers.get("origin") !== web.publicUrl) {
               return Promise.resolve(crossOriginResponse());
             }
-            return rpc(req).then(
-              (res) => {
-                if (res.headers.has("content-encoding")) return res;
-                const cl = res.headers.get("content-length");
-                if (cl !== null && Number(cl) < 1024) return res;
-                if (!/\bgzip\b/i.test(req.headers.get("accept-encoding") ?? "")) return res;
-                return compressed(req, res);
-              },
-              (err) =>
-                run(
-                  Effect.logError("answering the app failed", err).pipe(
-                    tagLogs("http"),
-                    Effect.as(new Response(PROBLEM, { status: 500 })),
-                  ),
+            return rpc(req).catch((err) =>
+              run(
+                Effect.logError("answering the app failed", err).pipe(
+                  tagLogs("http"),
+                  Effect.as(new Response(PROBLEM, { status: 500 })),
                 ),
+              ),
             );
           };
 
@@ -407,64 +408,56 @@ const serve = (web: WebConfig, logLevel: LogLevelName) =>
     }),
   );
 
-/**
- * Compresses an in-memory `Uint8Array` Effect HTTP response directly when
- * gzip is accepted and shrinks the body, avoiding Web `Response` round-trips.
- */
-function compressHttpResponse(
-  req: HttpServerRequest.HttpServerRequest,
-  res: HttpServerResponse.HttpServerResponse,
-): HttpServerResponse.HttpServerResponse {
-  if (res.body._tag !== "Uint8Array") return res;
-  if (Option.isSome(HttpHeaders.get(res.headers, "content-encoding"))) return res;
-  const accept = Option.getOrUndefined(HttpHeaders.get(req.headers, "accept-encoding"));
-  if (!accept || !/\bgzip\b/i.test(accept)) return res;
-  const raw = res.body.body;
-  if (raw.byteLength < 1024) return res;
-  const gzipped = Bun.gzipSync(raw as Uint8Array<ArrayBuffer>, { level: 1 });
-  if (gzipped.byteLength >= raw.byteLength) return res;
-  const vary = Option.getOrUndefined(HttpHeaders.get(res.headers, "vary"));
-  const nextHeaders = HttpHeaders.merge(
-    res.headers,
-    HttpHeaders.fromInput({
-      "content-encoding": "gzip",
-      ...(vary && /\baccept-encoding\b/i.test(vary)
-        ? {}
-        : { vary: vary ? `${vary}, Accept-Encoding` : "Accept-Encoding" }),
-    }),
-  );
-  return HttpServerResponse.uint8Array(gzipped, {
-    status: res.status,
-    statusText: res.statusText,
-    headers: nextHeaders,
-    cookies: res.cookies,
-    contentType: res.body.contentType,
-  });
-}
+/** Answers smaller than this go out as they are. */
+const GZIP_MIN_BYTES = 1024;
+const GZIP = /\bgzip\b/i;
+const VARY_ACCEPT_ENCODING = /\baccept-encoding\b/i;
 
 /**
- * Fallback compressor for streamed responses not already compressed inside
- * `compressHttpResponse`.
+ * Gzips an RPC answer when the browser takes gzip and it comes out smaller.
+ * A streamed answer, from a request with several calls, is gathered first.
  */
-async function compressed(req: Request, res: Response): Promise<Response> {
-  if (
-    !res.body ||
-    res.headers.has("content-encoding") ||
-    !/\bgzip\b/i.test(req.headers.get("accept-encoding") ?? "")
-  ) {
-    return res;
+function gzipResponse(
+  acceptEncoding: string | null,
+  res: HttpServerResponse.HttpServerResponse,
+): Effect.Effect<HttpServerResponse.HttpServerResponse> {
+  if (acceptEncoding === null || !GZIP.test(acceptEncoding) || "content-encoding" in res.headers) {
+    return Effect.succeed(res);
   }
-  const cl = res.headers.get("content-length");
-  if (cl !== null && Number(cl) < 1024) return res;
-  const raw = await res.bytes();
-  if (raw.byteLength < 1024) return new Response(raw, res);
-  const gzipped = Bun.gzipSync(raw, { level: 1 });
-  if (gzipped.byteLength >= raw.byteLength) return new Response(raw, res);
-  const headers = new Headers(res.headers);
-  headers.delete("Content-Length");
-  headers.set("Content-Encoding", "gzip");
-  if (!/\baccept-encoding\b/i.test(headers.get("Vary") ?? "")) headers.append("Vary", "Accept-Encoding");
-  return new Response(gzipped, { status: res.status, headers });
+  const body = res.body;
+  switch (body._tag) {
+    case "Uint8Array":
+      return Effect.succeed(gzipBytes(res, body.body, body.contentType, false));
+    case "Stream":
+      return Effect.interruptible(Stream.runCollect(body.stream)).pipe(
+        Effect.orDie,
+        Effect.map((chunks) => gzipBytes(res, Bytes.concat(chunks), body.contentType, true)),
+      );
+    default:
+      return Effect.succeed(res);
+  }
+}
+
+/** `res` with `raw` as its body, gzipped when that's worth it, or as it is when the body is already `raw`. */
+function gzipBytes(
+  res: HttpServerResponse.HttpServerResponse,
+  raw: Uint8Array,
+  contentType: string | undefined,
+  gathered: boolean,
+): HttpServerResponse.HttpServerResponse {
+  const options = { status: res.status, statusText: res.statusText, cookies: res.cookies, contentType };
+  if (raw.byteLength >= GZIP_MIN_BYTES) {
+    const gzipped = Bun.gzipSync(raw as Uint8Array<ArrayBuffer>, { level: 1 });
+    if (gzipped.byteLength < raw.byteLength) {
+      const vary = res.headers.vary;
+      let headers = HttpHeaders.set(res.headers, "content-encoding", "gzip");
+      if (!vary || !VARY_ACCEPT_ENCODING.test(vary)) {
+        headers = HttpHeaders.set(headers, "vary", vary ? `${vary}, Accept-Encoding` : "Accept-Encoding");
+      }
+      return HttpServerResponse.uint8Array(gzipped, { ...options, headers });
+    }
+  }
+  return gathered ? HttpServerResponse.uint8Array(raw, { ...options, headers: res.headers }) : res;
 }
 
 function redirect(location: string): Response {
