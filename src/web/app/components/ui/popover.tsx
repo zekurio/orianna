@@ -1,10 +1,7 @@
 import type { ComponentProps, JSX } from "@solidjs/web";
 import {
   Popover as PopoverPrimitive,
-  PopoverClose as PopoverClosePrimitive,
   PopoverContent as PopoverContentPrimitive,
-  PopoverDescription as PopoverDescriptionPrimitive,
-  PopoverTitle as PopoverTitlePrimitive,
   PopoverTrigger as PopoverTriggerPrimitive,
 } from "@ui-sdk/solid/popover";
 import { omit } from "solid-js";
@@ -50,64 +47,4 @@ function PopoverContent(props: PopoverContentProps) {
   );
 }
 
-/**
- * Kept for the old API. A popover is now anchored to its trigger, or to the
- * element its `anchor` prop names, so this renders a plain element.
- */
-function PopoverAnchor(props: ComponentProps<"div"> & { class?: string }) {
-  const rest = omit(props, "class");
-  return <div data-slot="popover-anchor" class={props.class} {...rest} />;
-}
-
-function PopoverClose(props: Omit<ComponentProps<typeof PopoverClosePrimitive>, "class" | "children"> & {
-  class?: string;
-  children?: JSX.Element;
-}) {
-  const rest = omit(props, "class");
-  return <PopoverClosePrimitive data-slot="popover-close" class={props.class} {...rest} />;
-}
-
-function PopoverHeader(props: ComponentProps<"div"> & { class?: string }) {
-  const rest = omit(props, "class");
-  return <div data-slot="popover-header" class={cn("flex flex-col gap-0.5 text-sm", props.class)} {...rest} />;
-}
-
-/** Names the popover, which is what screen readers hear for it. */
-function PopoverTitle(props: Omit<ComponentProps<typeof PopoverTitlePrimitive>, "class" | "children"> & {
-  class?: string;
-  children?: JSX.Element;
-}) {
-  const rest = omit(props, "class");
-  return (
-    <PopoverTitlePrimitive
-      data-slot="popover-title"
-      class={cn("font-sans font-medium", props.class)}
-      {...rest}
-    />
-  );
-}
-
-function PopoverDescription(props: Omit<ComponentProps<typeof PopoverDescriptionPrimitive>, "class" | "children"> & {
-  class?: string;
-  children?: JSX.Element;
-}) {
-  const rest = omit(props, "class");
-  return (
-    <PopoverDescriptionPrimitive
-      data-slot="popover-description"
-      class={cn("text-muted-foreground", props.class)}
-      {...rest}
-    />
-  );
-}
-
-export {
-  Popover,
-  PopoverAnchor,
-  PopoverClose,
-  PopoverContent,
-  PopoverDescription,
-  PopoverHeader,
-  PopoverTitle,
-  PopoverTrigger,
-};
+export { Popover, PopoverContent, PopoverTrigger };

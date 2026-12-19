@@ -1,32 +1,42 @@
 import { cn } from "cn";
-import { type Accessor, createMemo, For, Show, useContext } from "solid-js";
+import { type Accessor, createMemo, createSignal, For, lazy, Loading, Show, useContext } from "solid-js";
 import {
   BookOpenTextIcon,
   CaretDownIcon,
   CaretUpDownIcon,
-  CheckIcon,
   type Icon,
   ShieldStarIcon,
-  SignOutIcon,
   SpeakerHighIcon,
   ThumbsUpIcon,
-  UserCircleIcon,
 } from "@/components/icons";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { buttonVariants } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import type { GuildInfo } from "../rpc.ts";
 import { useSession } from "./App.tsx";
-import { GuildContext, guildPath, homeGuild, lastGuild, parseGuildPath, rememberGuild } from "./guild.tsx";
+import { GuildContext, guildPath, homeGuild, lastGuild, parseGuildPath } from "./guild.tsx";
 import portrait from "./orianna.png";
-import { Link, navigate } from "./router.tsx";
+import { Link } from "./router.tsx";
+
+// Dropdown menu behavior (@ui-sdk/solid/menu) loads when a member hovers,
+// focuses, or opens either header menu so the initial bundle stays lean.
+const loadMenus = () => import("./HeaderMenus.tsx");
+const prefetchMenus = () => void loadMenus();
+const GuildSwitcherMenu = lazy(() =>
+  loadMenus().then(({ GuildSwitcherMenu }) => ({ default: GuildSwitcherMenu })),
+);
+const UserMenuDropdown = lazy(() =>
+  loadMenus().then(({ UserMenuDropdown }) => ({ default: UserMenuDropdown })),
+);
+
+export const GUILD_TRIGGER_CLASS = buttonVariants({
+  variant: "ghost",
+  className: "h-10 min-w-0 gap-2 px-2 font-medium text-foreground",
+});
+
+export const USER_TRIGGER_CLASS = buttonVariants({
+  variant: "outline",
+  className: "group h-10 shrink-0 gap-2.5 rounded-full p-1 sm:ml-auto sm:pr-3.5 lg:max-xl:pr-1",
+});
 
 /** A guild's pages, by their path within it. */
 const TABS: { page: string; label: string; icon: Icon }[] = [
@@ -148,50 +158,55 @@ export function TabBar(props: { path: string }) {
   );
 }
 
-/**
- * The guild the page is about, or outside a guild the one the tabs lead to,
- * and a menu of the others the member shares with the bot. Picking one keeps
- * the page, like karma, in that guild; outside a guild, like on the
- * profile, it stays on the page and points the tabs at that guild.
- */
 function GuildSwitcher(props: { current: GuildInfo | undefined; path: string }) {
-  const session = useSession();
-  const pick = (guildId: string) => {
-    const page = parseGuildPath(props.path)?.page;
-    if (page) navigate(guildPath(guildId, page));
-    else rememberGuild(guildId);
-  };
   return (
     <Show when={props.current} fallback={<span class="text-muted-foreground">No servers</span>}>
-      {(current) => (
-        <DropdownMenu>
-          <DropdownMenuTrigger
-            class={buttonVariants({
-              variant: "ghost",
-              className: "h-10 min-w-0 gap-2 px-2 font-medium text-foreground",
-            })}
-          >
-            <GuildIcon guild={current()} />
-            <span class="truncate">{current().name}</span>
-            <CaretUpDownIcon class="text-muted-foreground" />
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" sideOffset={8} collisionPadding={12} class="w-72">
-            <DropdownMenuLabel>Servers</DropdownMenuLabel>
-            <For each={session().guilds}>
-              {(guild) => (
-                <DropdownMenuItem onSelect={() => pick(guild.id)}>
-                  <GuildIcon guild={guild} />
-                  <span class="truncate">{guild.name}</span>
-                  <Show when={guild.id === current().id}>
-                    <CheckIcon class="ml-auto" />
-                  </Show>
-                </DropdownMenuItem>
-              )}
-            </For>
-          </DropdownMenuContent>
-        </DropdownMenu>
-      )}
+      {(current) => <GuildSwitcherControl current={current()} path={props.path} />}
     </Show>
+  );
+}
+
+function GuildSwitcherControl(props: { current: GuildInfo; path: string }) {
+  const [mounted, setMounted] = createSignal(false);
+  const activate = () => setMounted(true);
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      setMounted(true);
+    }
+  };
+  return (
+    <Show
+      when={mounted()}
+      fallback={<GuildTriggerButton current={props.current} onActivate={activate} onKeyDown={onKeyDown} />}
+    >
+      <Loading fallback={<GuildTriggerButton current={props.current} onActivate={activate} onKeyDown={onKeyDown} />}>
+        <GuildSwitcherMenu current={props.current} path={props.path} />
+      </Loading>
+    </Show>
+  );
+}
+
+function GuildTriggerButton(props: {
+  current: GuildInfo;
+  onActivate: () => void;
+  onKeyDown: (event: KeyboardEvent) => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-haspopup="menu"
+      aria-expanded="false"
+      class={GUILD_TRIGGER_CLASS}
+      onPointerEnter={prefetchMenus}
+      onFocus={prefetchMenus}
+      onClick={props.onActivate}
+      onKeyDown={props.onKeyDown}
+    >
+      <GuildIcon guild={props.current} />
+      <span class="truncate">{props.current.name}</span>
+      <CaretUpDownIcon class="text-muted-foreground" />
+    </button>
   );
 }
 
@@ -217,50 +232,42 @@ function initials(name: string): string {
 }
 
 function UserMenu() {
-  const session = useSession();
+  const [mounted, setMounted] = createSignal(false);
+  const activate = () => setMounted(true);
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      setMounted(true);
+    }
+  };
   return (
-    <DropdownMenu>
-      <DropdownMenuTrigger
-        class={buttonVariants({
-          variant: "outline",
-          className: "group h-10 shrink-0 gap-2.5 rounded-full p-1 sm:ml-auto sm:pr-3.5 lg:max-xl:pr-1",
-        })}
-      >
-        <Avatar>
-          <AvatarImage src={session().user.avatarUrl} alt="" />
-          <AvatarFallback>{session().user.name.slice(0, 1)}</AvatarFallback>
-        </Avatar>
-        <span class="max-sm:hidden lg:max-xl:hidden">{session().user.name}</span>
-        <CaretDownIcon class="text-muted-foreground transition-transform group-data-open:rotate-180 max-sm:hidden lg:max-xl:hidden" />
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" sideOffset={8} collisionPadding={12} class="w-64">
-        <DropdownMenuLabel class="flex items-center gap-2.5 px-2 py-2">
-          <Avatar>
-            <AvatarImage src={session().user.avatarUrl} alt="" />
-            <AvatarFallback>{session().user.name.slice(0, 1)}</AvatarFallback>
-          </Avatar>
-          <span class="grid min-w-0">
-            <span class="truncate text-sm text-foreground">{session().user.name}</span>
-            <Show when={session().user.tag !== session().user.name}>
-              <span class="truncate font-normal">{session().user.tag}</span>
-            </Show>
-          </span>
-        </DropdownMenuLabel>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem onSelect={() => navigate("/profile")}>
-          <UserCircleIcon />
-          Profile
-        </DropdownMenuItem>
-        <DropdownMenuItem variant="destructive" onSelect={signOut}>
-          <SignOutIcon />
-          Sign out
-        </DropdownMenuItem>
-      </DropdownMenuContent>
-    </DropdownMenu>
+    <Show when={mounted()} fallback={<UserTriggerButton onActivate={activate} onKeyDown={onKeyDown} />}>
+      <Loading fallback={<UserTriggerButton onActivate={activate} onKeyDown={onKeyDown} />}>
+        <UserMenuDropdown />
+      </Loading>
+    </Show>
   );
 }
 
-async function signOut() {
-  await fetch("/auth/logout", { method: "POST" });
-  window.location.assign("/");
+function UserTriggerButton(props: { onActivate: () => void; onKeyDown: (event: KeyboardEvent) => void }) {
+  const session = useSession();
+  return (
+    <button
+      type="button"
+      aria-haspopup="menu"
+      aria-expanded="false"
+      class={USER_TRIGGER_CLASS}
+      onPointerEnter={prefetchMenus}
+      onFocus={prefetchMenus}
+      onClick={props.onActivate}
+      onKeyDown={props.onKeyDown}
+    >
+      <Avatar>
+        <AvatarImage src={session().user.avatarUrl} alt="" />
+        <AvatarFallback>{session().user.name.slice(0, 1)}</AvatarFallback>
+      </Avatar>
+      <span class="max-sm:hidden lg:max-xl:hidden">{session().user.name}</span>
+      <CaretDownIcon class="text-muted-foreground transition-transform group-data-open:rotate-180 max-sm:hidden lg:max-xl:hidden" />
+    </button>
+  );
 }

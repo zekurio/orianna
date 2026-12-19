@@ -14,6 +14,12 @@ import {
   WarningIcon,
   XCircleIcon,
 } from "@/components/icons";
+import { setToasterMounted } from "./toaster-mount.ts";
+
+// Mount `<Toaster />` as soon as any page that imports `toast` loads, so the
+// region is ready before the member triggers an action while staying out of the
+// initial bundle.
+queueMicrotask(() => setToasterMounted(true));
 
 // Feedback for an action that just ran: a saved setting, a call that failed.
 // Pages call `toast.success(...)` or `toast.error(...)`; the app renders one
@@ -27,15 +33,19 @@ export interface ToastOptions {
 /** Shows a toast, and returns its id, so a later call can update or dismiss it. */
 export const toast = {
   success(title: string, options?: ToastOptions): string {
+    setToasterMounted(true);
     return push.success(title, options);
   },
   error(title: string, options?: ToastOptions): string {
+    setToasterMounted(true);
     return push.error(title, options);
   },
   info(title: string, options?: ToastOptions): string {
+    setToasterMounted(true);
     return push.info(title, options);
   },
   warning(title: string, options?: ToastOptions): string {
+    setToasterMounted(true);
     return push.warning(title, options);
   },
 };

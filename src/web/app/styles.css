@@ -6,8 +6,10 @@
 /* Classes come from the app's files only. Without source(), Tailwind also
    builds whatever looks like a class in the bot's code and in packages. */
 @import "tailwindcss" source(".");
-@import "tw-animate-css";
 @import "./shadcn.css";
+
+/* Exclude JS identifiers and comments that look like Tailwind utility names. */
+@source not inline("container static inline visible outline transform ordinal lowercase text-xs/4");
 
 /* Fredoka for headings, in Latin. Kept explicit so the Hebrew subset
    @fontsource-variable/fredoka/wght.css adds stays out; scripts/build.ts
@@ -33,9 +35,6 @@
     U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F,
     U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
-
-/* The app is dark only; components' `dark:` styles always apply. */
-@custom-variant dark (&:is(.dark *));
 
 /* The colours come from Orianna's portrait: its background, her porcelain
    face, her hair, the brass of her hair band and key, and her eyes. The

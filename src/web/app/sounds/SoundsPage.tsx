@@ -55,7 +55,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
 import { type EmojiInfo, type Soundboard, type SoundboardVoice, type SoundInfo, soundKey } from "../../rpc.ts";
-import { Api, failureMessage, SOUND_KEYS, soundboardQuery } from "../api.ts";
+import { Api, failureMessage, SOUND_KEYS, soundboardQuery, soundboardVoiceQuery } from "../api.ts";
 import { useSession } from "../App.tsx";
 import { useAtomRefresh, useAtomSet, useAtomValue } from "../atoms.ts";
 import { emojiImage } from "../emojis.ts";
@@ -113,15 +113,11 @@ const SORT_ITEMS: { value: SoundSort; label: string }[] = [
 
 const PADS = "grid grid-cols-2 gap-3 sm:grid-cols-[repeat(auto-fill,minmax(11rem,1fr))]";
 
-/** Live voice state is short-lived and shouldn't sit in the registry's idle cache. */
-const liveVoiceQuery = (guildId: string) =>
-  Api.query("soundboardVoice", { guildId }, { reactivityKeys: SOUND_KEYS, timeToLive: 0 });
-
 export function SoundsPage() {
   const guild = useGuild();
   const result = useAtomValue(() => soundboardQuery(guild().id));
-  const voiceResult = useAtomValue(() => liveVoiceQuery(guild().id));
-  const refreshVoice = useAtomRefresh(() => liveVoiceQuery(guild().id));
+  const voiceResult = useAtomValue(() => soundboardVoiceQuery(guild().id));
+  const refreshVoice = useAtomRefresh(() => soundboardVoiceQuery(guild().id));
   createEffect(
     () => guild().id,
     (guildId) => {

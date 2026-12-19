@@ -4,9 +4,7 @@ import {
   DialogBackdrop as DialogBackdropPrimitive,
   DialogClose as DialogClosePrimitive,
   DialogContent as DialogContentPrimitive,
-  DialogDescription as DialogDescriptionPrimitive,
   DialogTitle as DialogTitlePrimitive,
-  DialogTrigger as DialogTriggerPrimitive,
 } from "@ui-sdk/solid/dialog";
 import { omit, Show } from "solid-js";
 import { cn } from "cn";
@@ -21,31 +19,6 @@ function Dialog(props: ComponentProps<typeof DialogPrimitive>) {
   return <DialogPrimitive {...props} />;
 }
 
-type DialogTriggerProps = Omit<ComponentProps<typeof DialogTriggerPrimitive>, "class" | "children"> & {
-  class?: string;
-  children?: JSX.Element;
-};
-
-function DialogTrigger(props: DialogTriggerProps) {
-  const rest = omit(props, "class");
-  return <DialogTriggerPrimitive data-slot="dialog-trigger" class={props.class} {...rest} />;
-}
-
-/** Kept for the old API: the dialog brings its own layer, so its children render as they are. */
-function DialogPortal(props: { children?: JSX.Element }) {
-  return <>{props.children}</>;
-}
-
-type DialogCloseProps = Omit<ComponentProps<typeof DialogClosePrimitive>, "class" | "children"> & {
-  class?: string;
-  children?: JSX.Element;
-};
-
-function DialogClose(props: DialogCloseProps) {
-  const rest = omit(props, "class");
-  return <DialogClosePrimitive data-slot="dialog-close" class={props.class} {...rest} />;
-}
-
 type DialogOverlayProps = Omit<ComponentProps<typeof DialogBackdropPrimitive>, "class" | "children"> & {
   class?: string;
   children?: JSX.Element;
@@ -57,7 +30,7 @@ function DialogOverlay(props: DialogOverlayProps) {
     <DialogBackdropPrimitive
       data-slot="dialog-overlay"
       class={cn(
-        "fixed inset-0 isolate z-50 bg-black/10 duration-100 supports-backdrop-filter:backdrop-blur-xs data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0",
+        "fixed inset-0 isolate z-50 bg-black/10 duration-100 overlay-blur data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0",
         props.class,
       )}
       {...rest}
@@ -146,34 +119,4 @@ function DialogTitle(props: DialogTitleProps) {
   );
 }
 
-type DialogDescriptionProps = Omit<ComponentProps<typeof DialogDescriptionPrimitive>, "class" | "children"> & {
-  class?: string;
-  children?: JSX.Element;
-};
-
-function DialogDescription(props: DialogDescriptionProps) {
-  const rest = omit(props, "class");
-  return (
-    <DialogDescriptionPrimitive
-      data-slot="dialog-description"
-      class={cn(
-        "text-sm text-muted-foreground *:[a]:underline *:[a]:underline-offset-3 *:[a]:hover:text-foreground",
-        props.class,
-      )}
-      {...rest}
-    />
-  );
-}
-
-export {
-  Dialog,
-  DialogClose,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogOverlay,
-  DialogPortal,
-  DialogTitle,
-  DialogTrigger,
-};
+export { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle };

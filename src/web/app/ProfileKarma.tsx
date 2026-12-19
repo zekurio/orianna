@@ -109,7 +109,7 @@ function Standing(props: { standing: KarmaStanding }) {
 /** A server where karma is off, greyed out, with what the member had when it was on. */
 function Off(props: { standing: KarmaOff }) {
   return (
-    <li class="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-4 px-5 py-4 opacity-50 grayscale">
+    <li class="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-4 px-5 py-4 opacity-50 [filter:grayscale(100%)]">
       <GuildIcon guild={props.standing.guild} class="size-10" />
       <div class="flex min-w-0 flex-col gap-1">
         <span class="truncate font-medium text-foreground">{props.standing.guild.name}</span>
@@ -122,10 +122,12 @@ function Off(props: { standing: KarmaOff }) {
   );
 }
 
+const pluralRules = new Intl.PluralRules("en", { type: "ordinal" });
+
 /** 1st, 2nd, 3rd, 4th… */
 function ordinal(n: number): string {
   const suffix: Record<string, string> = { one: "st", two: "nd", few: "rd", other: "th" };
-  return `${n}${suffix[new Intl.PluralRules("en", { type: "ordinal" }).select(n)]}`;
+  return `${n}${suffix[pluralRules.select(n)]}`;
 }
 
 /** Past this many votes an hour, the meter is one bar instead of a segment per vote. */
