@@ -1,5 +1,4 @@
-import { Context, Data, Duration, Effect, FileSystem, Layer, Path, Semaphore, Stream } from "effect";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { Context, Data, Duration, Effect, FileSystem, Layer, Path, Semaphore } from "effect";
 import { refuse, type UserError } from "../commands/command.ts";
 import { PEAKS } from "../web/rpc.ts";
 
@@ -105,7 +104,6 @@ class FfmpegError extends Data.TaggedError("FfmpegError")<{
 }> {}
 
 const makeAudio = Effect.gen(function* () {
-  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const slots = yield* Semaphore.make(MAX_RUNNING);
@@ -124,35 +122,68 @@ const makeAudio = Effect.gen(function* () {
   }
 
   /**
-   * Runs `ffmpeg` or `ffprobe` and collects what it writes and its exit code.
-   * When `onStdout` is given, stdout chunks are streamed to it instead of
-   * buffered. A run that takes too long is killed rather than left to hang.
+   * Runs `ffmpeg` or `ffprobe` directly via `Bun.spawn` and collects what it
+   * writes and its exit code. When `onStdout` is given, stdout chunks are
+   * streamed straight to it without buffering. A run that takes too long or is
+   * interrupted is killed rather than left to hang.
    */
   function run(command: string, args: string[], onStdout?: (chunk: Uint8Array) => void) {
-    return Effect.gen(function* () {
-      const proc = yield* ChildProcess.make(command, args).pipe(
-        Effect.mapError(
-          (err) => new FfmpegError({ message: `couldn't run ${command}: ${err.message}`, kind: "setup" }),
-        ),
-      );
-      const readStdout = onStdout
-        ? Stream.runForEach(proc.stdout, (chunk) => Effect.sync(() => onStdout(chunk))).pipe(
-            Effect.as(new Uint8Array(0)),
-          )
-        : Stream.mkUint8Array(proc.stdout);
-      const [stdout, stderr, code] = yield* Effect.all(
-        [readStdout, Stream.mkString(Stream.decodeText(proc.stderr)), proc.exitCode],
-        { concurrency: "unbounded" },
-      ).pipe(Effect.mapError((err) => new FfmpegError({ message: err.message, kind: "file" })));
-      return { stdout, stderr, code };
-    }).pipe(
-      Effect.scoped,
+    return Effect.acquireUseRelease(
+      Effect.try({
+        try: () => Bun.spawn([command, ...args], { stdin: "ignore", stdout: "pipe", stderr: "pipe" }),
+        catch: (err) =>
+          new FfmpegError({
+            message: `couldn't run ${command}: ${err instanceof Error ? err.message : String(err)}`,
+            kind: "setup",
+          }),
+      }),
+      (proc) =>
+        Effect.tryPromise({
+          try: async () => {
+            const readStdout = onStdout
+              ? (async () => {
+                  const reader = proc.stdout.getReader();
+                  try {
+                    for (;;) {
+                      const { done, value } = await reader.read();
+                      if (done) break;
+                      if (value) onStdout(value);
+                    }
+                  } finally {
+                    reader.releaseLock();
+                  }
+                  return new Uint8Array(0);
+                })()
+              : new Response(proc.stdout).bytes();
+            const [stdout, stderr, code] = await Promise.all([
+              readStdout,
+              new Response(proc.stderr).text(),
+              proc.exited,
+            ]);
+            return { stdout, stderr, code };
+          },
+          catch: (err) =>
+            new FfmpegError({
+              message: err instanceof Error ? err.message : String(err),
+              kind: "file",
+            }),
+        }),
+      (proc) =>
+        Effect.sync(() => {
+          if (proc.exitCode === null) {
+            try {
+              proc.kill();
+            } catch {
+              // already exited
+            }
+          }
+        }),
+    ).pipe(
       Effect.timeoutOrElse({
         duration: TIMEOUT,
         orElse: () =>
           Effect.fail(new FfmpegError({ message: `${command} took too long and was stopped`, kind: "timeout" })),
       }),
-      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     );
   }
 
@@ -219,10 +250,15 @@ const makeAudio = Effect.gen(function* () {
         // ffmpeg reads m4a and the like from a file, not from a pipe.
         yield* fs.writeFile(input, file).pipe(Effect.orDie);
 
-        const inputDurationMs = yield* probe(input);
-        const requestedMs = (trim.endMs ?? inputDurationMs ?? Number.POSITIVE_INFINITY) - trim.startMs;
         const maxMs = trim.maxSeconds > 0 ? trim.maxSeconds * 1000 : Number.POSITIVE_INFINITY;
-        const estimatedMs = Math.min(requestedMs, maxMs);
+        // Skip the separate ffprobe spawn on the common path: we only need
+        // input duration before encoding when fading out an uncapped clip
+        // longer than 120s, or afterwards when the output actually hits maxMs.
+        const needsInitialProbe =
+          (trim.fadeOutMs ?? 0) > 0 && trim.endMs === null && (trim.maxSeconds === 0 || trim.maxSeconds > 120);
+        let inputDurationMs: number | null | undefined = needsInitialProbe ? yield* probe(input) : undefined;
+        const requestedMsBefore = (trim.endMs ?? inputDurationMs ?? Number.POSITIVE_INFINITY) - trim.startMs;
+        const estimatedMs = Math.min(requestedMsBefore, maxMs);
 
         // `-ss` and `-to` come before `-i` so ffmpeg seeks instead of decoding
         // all the way there; `-t` comes after as a hard cap when `maxSeconds > 0`.
@@ -239,8 +275,13 @@ const makeAudio = Effect.gen(function* () {
             "-nostdin",
             "-v",
             "error",
-            "-ss",
-            `${trim.startMs / 1000}`,
+            "-threads",
+            "1",
+            "-filter_threads",
+            "1",
+            "-filter_complex_threads",
+            "1",
+            ...(trim.startMs > 0 ? ["-ss", `${trim.startMs / 1000}`] : []),
             ...(trim.endMs === null ? [] : ["-to", `${trim.endMs / 1000}`]),
             "-i",
             input,
@@ -279,12 +320,22 @@ const makeAudio = Effect.gen(function* () {
           ],
           (chunk) => analyzer.push(chunk),
         );
-        if (encoded.code !== 0) return yield* unreadable(encoded.stderr, encoded.code);
+        if (encoded.code !== 0) {
+          if (inputDurationMs === undefined) yield* probe(input);
+          return yield* unreadable(encoded.stderr, encoded.code);
+        }
         if (analyzer.samples === 0 || analyzer.loudest < SILENT) return yield* refuse(SILENT_PART);
 
         const audio = yield* fs.readFile(out).pipe(Effect.orDie);
         const durationMs = Math.round(analyzer.samples / SAMPLES_PER_MS);
-        const cut = trim.maxSeconds > 0 && requestedMs > maxMs && durationMs >= maxMs - 100;
+        let cut = false;
+        if (trim.maxSeconds > 0 && durationMs >= maxMs - 100) {
+          if (trim.endMs === null && inputDurationMs === undefined) {
+            inputDurationMs = yield* probe(input);
+          }
+          const requestedMs = (trim.endMs ?? inputDurationMs ?? Number.POSITIVE_INFINITY) - trim.startMs;
+          cut = requestedMs > maxMs;
+        }
 
         return { audio, durationMs, peaks: analyzer.peaks(), cut };
       }).pipe(
@@ -305,7 +356,6 @@ const makeAudio = Effect.gen(function* () {
         const dir = yield* fs.makeTempDirectoryScoped({ prefix: "orianna-preview-" }).pipe(Effect.orDie);
         const input = path.join(dir, "input");
         yield* fs.writeFile(input, file).pipe(Effect.orDie);
-        yield* probe(input);
 
         const out = path.join(dir, "preview.mp3");
         const encoded = yield* run("ffmpeg", [
@@ -313,6 +363,8 @@ const makeAudio = Effect.gen(function* () {
           "-nostdin",
           "-v",
           "error",
+          "-threads",
+          "1",
           "-i",
           input,
           "-map",
@@ -332,7 +384,10 @@ const makeAudio = Effect.gen(function* () {
           "mp3",
           out,
         ]);
-        if (encoded.code !== 0) return yield* unreadable(encoded.stderr, encoded.code);
+        if (encoded.code !== 0) {
+          yield* probe(input);
+          return yield* unreadable(encoded.stderr, encoded.code);
+        }
         return yield* fs.readFile(out).pipe(Effect.orDie);
       }).pipe(
         Effect.scoped,

@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, gt, lte, ne, sql } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import { Context, Effect, Layer, Semaphore } from "effect";
 import type { KarmaConfig, KarmaRule } from "../config.ts";
 import { Database, type DB, type Transaction } from "../db/index.ts";
@@ -91,10 +91,6 @@ export class Karma extends Context.Service<
       const lock = yield* Semaphore.make(1);
       const stmts = statementsFor(db);
 
-      function countAbove(value: number): number {
-        return (value > 0 ? stmts.countAbovePos() : stmts.countAboveNeg()).get({ guildId, value })?.n ?? 0;
-      }
-
       /** Adds `amount` to the member's karma. */
       function add(tx: Transaction, userId: string, amount: number): Change {
         const { value } = tx
@@ -149,13 +145,13 @@ export class Karma extends Context.Service<
 
       /** Whether the member already voted on the message. */
       const voted = (messageId: string, voterId: string) =>
-        stmts.voted().get({ messageId, voterId }) !== undefined;
+        stmts.voted().get(messageId, voterId) !== null;
 
       /** Records a vote and what it changes, unless the member voted on the message already or used up their hour. */
       function vote(config: KarmaConfig, messageId: string, voterId: string, authorId: string, value: 1 | -1) {
         return db.transaction((tx): Change[] => {
           const now = new Date();
-          const given = stmts.givenVotes().get({ guildId, voterId, since: now.getTime() - HOUR })?.n ?? 0;
+          const given = stmts.givenVotes().get(guildId, voterId, now.getTime() - HOUR)?.n ?? 0;
           if (given >= config.votesPerHour) return [];
           const recorded = tx
             .insert(karmaVotes)
@@ -189,60 +185,35 @@ export class Karma extends Context.Service<
             );
           }),
 
-        of: (userId) => Effect.sync(() => stmts.of().get({ guildId, userId })?.value ?? 0),
+        of: (userId) => Effect.sync(() => stmts.of().get(guildId, userId)?.value ?? 0),
 
-        top: (limit) => Effect.sync(() => stmts.top().all({ guildId, limit })),
+        top: (limit) => Effect.sync(() => stmts.top().all(guildId, limit)),
 
         ranked: ({ limit, userIds }) =>
           Effect.sync(() => {
             if (userIds?.length === 0 || limit === 0) return [];
             if (!userIds) {
               const rows =
-                limit === undefined ? stmts.rankedAll().all({ guildId }) : stmts.rankedTop().all({ guildId, limit });
+                limit === undefined ? stmts.rankedAll().all(guildId) : stmts.rankedTop().all(guildId, limit);
               let rank = 1;
               return rows.map((row, i) => {
                 if (i > 0 && row.value !== rows[i - 1]!.value) rank = i + 1;
                 return { userId: row.userId, value: row.value, rank };
               });
             }
-            const ofStmt = stmts.of();
             if (userIds.length === 1) {
-              const userId = userIds[0]!;
-              const row = ofStmt.get({ guildId, userId });
-              if (!row || row.value === 0) return [];
-              return [{ userId, value: row.value, rank: 1 + countAbove(row.value) }];
+              const row = stmts.rankedSingle().get(guildId, userIds[0]!);
+              return row ? [row] : [];
             }
-            const seen = new Set<string>();
-            const rows: { userId: string; value: number }[] = [];
-            for (const userId of userIds) {
-              if (seen.has(userId)) continue;
-              seen.add(userId);
-              const row = ofStmt.get({ guildId, userId });
-              if (row && row.value !== 0) rows.push({ userId, value: row.value });
-            }
-            if (rows.length === 0) return [];
-            rows.sort((a, b) => b.value - a.value || (a.userId < b.userId ? -1 : a.userId > b.userId ? 1 : 0));
-            const kept = limit !== undefined && limit >= 0 ? rows.slice(0, limit) : rows;
-            // Telescope counts across descending distinct values so the covering
-            // index is scanned at most once instead of once per matched member.
-            let prevVal: number | undefined;
-            let above = 0;
-            return kept.map((row) => {
-              if (prevVal === undefined) {
-                above = countAbove(row.value);
-                prevVal = row.value;
-              } else if (row.value !== prevVal) {
-                const stmt = row.value < 0 && prevVal >= 0 ? stmts.countBetweenNe0() : stmts.countBetween();
-                above += stmt.get({ guildId, lo: row.value, hi: prevVal })?.n ?? 0;
-                prevVal = row.value;
-              }
-              return { userId: row.userId, value: row.value, rank: 1 + above };
-            });
+            const idsJson = JSON.stringify(userIds);
+            return limit !== undefined && limit >= 0
+              ? stmts.rankedSearchLimit().all(guildId, idsJson, limit)
+              : stmts.rankedSearch().all(guildId, idsJson);
           }),
 
         recentVotes: (voterId) =>
           Effect.sync(() =>
-            stmts.recentVotes().all({ guildId, voterId, since: Date.now() - HOUR }).map((row) => row.votedAt),
+            stmts.recentVotes().all(guildId, voterId, Date.now() - HOUR).map((row) => new Date(row.votedAt)),
           ),
       };
     }),
@@ -290,132 +261,125 @@ function ruleName(rule: KarmaRule): string {
   return `${rule.when} ${rule.value}: ${rule.action}`;
 }
 
+/** Single-query telescoping rank CTE over the covering `(guild_id, value)` index. */
+const RANKED_SEARCH_BASE = `
+  deltas AS (
+    SELECT
+      user_id,
+      value,
+      CASE
+        WHEN prev_val IS NULL THEN (
+          SELECT COUNT(*) FROM karma k
+          WHERE k.guild_id = ?1 AND k.value > matched.value AND (matched.value > 0 OR k.value != 0)
+        )
+        WHEN value = prev_val THEN 0
+        WHEN value < 0 AND prev_val >= 0 THEN (
+          SELECT COUNT(*) FROM karma k
+          WHERE k.guild_id = ?1 AND k.value > matched.value AND k.value <= matched.prev_val AND k.value != 0
+        )
+        ELSE (
+          SELECT COUNT(*) FROM karma k
+          WHERE k.guild_id = ?1 AND k.value > matched.value AND k.value <= matched.prev_val
+        )
+      END AS delta
+    FROM matched
+  )
+  SELECT
+    user_id AS userId,
+    value,
+    1 + SUM(delta) OVER (ORDER BY value DESC, user_id ASC) AS rank
+  FROM deltas
+  ORDER BY value DESC, user_id ASC`;
+
+const RANKED_SEARCH_SQL = `
+  WITH matched AS (
+    SELECT
+      user_id,
+      value,
+      LAG(value) OVER (ORDER BY value DESC, user_id ASC) AS prev_val
+    FROM karma
+    WHERE guild_id = ?1
+      AND user_id IN (SELECT value FROM json_each(?2))
+      AND value != 0
+    ORDER BY value DESC, user_id ASC
+  ),${RANKED_SEARCH_BASE}`;
+
+const RANKED_SEARCH_LIMIT_SQL = `
+  WITH limited AS (
+    SELECT user_id, value
+    FROM karma
+    WHERE guild_id = ?1
+      AND user_id IN (SELECT value FROM json_each(?2))
+      AND value != 0
+    ORDER BY value DESC, user_id ASC
+    LIMIT ?3
+  ),
+  matched AS (
+    SELECT
+      user_id,
+      value,
+      LAG(value) OVER (ORDER BY value DESC, user_id ASC) AS prev_val
+    FROM limited
+  ),${RANKED_SEARCH_BASE}`;
+
 function makeKarmaStatements(db: DB) {
+  const client = db.$client;
   const lazy = <T>(build: () => T) => {
     let stmt: T | undefined;
     return () => (stmt ??= build());
   };
   return {
     voted: lazy(() =>
-      db
-        .select({ one: sql<number>`1` })
-        .from(karmaVotes)
-        .where(
-          and(
-            eq(karmaVotes.messageId, sql.placeholder("messageId")),
-            eq(karmaVotes.voterId, sql.placeholder("voterId")),
-          ),
-        )
-        .prepare(),
+      client.query<{ readonly one: number }, [string, string]>(
+        "SELECT 1 AS one FROM karma_votes WHERE message_id = ?1 AND voter_id = ?2",
+      ),
     ),
     of: lazy(() =>
-      db
-        .select({ value: karma.value })
-        .from(karma)
-        .where(and(eq(karma.guildId, sql.placeholder("guildId")), eq(karma.userId, sql.placeholder("userId"))))
-        .prepare(),
+      client.query<{ readonly value: number }, [string, string]>(
+        "SELECT value FROM karma WHERE guild_id = ?1 AND user_id = ?2",
+      ),
     ),
     top: lazy(() =>
-      db
-        .select({ userId: karma.userId, value: karma.value })
-        .from(karma)
-        .where(and(eq(karma.guildId, sql.placeholder("guildId")), ne(karma.value, 0)))
-        .orderBy(desc(karma.value))
-        .limit(sql.placeholder("limit"))
-        .prepare(),
+      client.query<{ userId: string; value: number }, [string, number]>(
+        "SELECT user_id AS userId, value FROM karma WHERE guild_id = ?1 AND value != 0 ORDER BY value DESC LIMIT ?2",
+      ),
     ),
     rankedTop: lazy(() =>
-      db
-        .select({ userId: karma.userId, value: karma.value })
-        .from(karma)
-        .where(and(eq(karma.guildId, sql.placeholder("guildId")), ne(karma.value, 0)))
-        .orderBy(desc(karma.value), asc(karma.userId))
-        .limit(sql.placeholder("limit"))
-        .prepare(),
+      client.query<{ userId: string; value: number }, [string, number]>(
+        "SELECT user_id AS userId, value FROM karma WHERE guild_id = ?1 AND value != 0 ORDER BY value DESC, user_id ASC LIMIT ?2",
+      ),
     ),
     rankedAll: lazy(() =>
-      db
-        .select({ userId: karma.userId, value: karma.value })
-        .from(karma)
-        .where(and(eq(karma.guildId, sql.placeholder("guildId")), ne(karma.value, 0)))
-        .orderBy(desc(karma.value), asc(karma.userId))
-        .prepare(),
+      client.query<{ userId: string; value: number }, [string]>(
+        "SELECT user_id AS userId, value FROM karma WHERE guild_id = ?1 AND value != 0 ORDER BY value DESC, user_id ASC",
+      ),
     ),
-    // When value > 0, every row with value > ? is already non-zero, letting
-    // SQLite count straight from karma_guild_id_value_idx without filtering.
-    countAbovePos: lazy(() =>
-      db
-        .select({ n: count() })
-        .from(karma)
-        .where(and(eq(karma.guildId, sql.placeholder("guildId")), gt(karma.value, sql.placeholder("value"))))
-        .prepare(),
+    rankedSingle: lazy(() =>
+      client.query<{ userId: string; value: number; rank: number }, [string, string]>(
+        `SELECT user_id AS userId, value,
+          1 + (
+            SELECT COUNT(*) FROM karma k
+            WHERE k.guild_id = ?1 AND k.value > karma.value AND (karma.value > 0 OR k.value != 0)
+          ) AS rank
+        FROM karma
+        WHERE guild_id = ?1 AND user_id = ?2 AND value != 0`,
+      ),
     ),
-    countAboveNeg: lazy(() =>
-      db
-        .select({ n: count() })
-        .from(karma)
-        .where(
-          and(
-            eq(karma.guildId, sql.placeholder("guildId")),
-            gt(karma.value, sql.placeholder("value")),
-            ne(karma.value, 0),
-          ),
-        )
-        .prepare(),
+    rankedSearch: lazy(() =>
+      client.query<{ userId: string; value: number; rank: number }, [string, string]>(RANKED_SEARCH_SQL),
     ),
-    countBetween: lazy(() =>
-      db
-        .select({ n: count() })
-        .from(karma)
-        .where(
-          and(
-            eq(karma.guildId, sql.placeholder("guildId")),
-            gt(karma.value, sql.placeholder("lo")),
-            lte(karma.value, sql.placeholder("hi")),
-          ),
-        )
-        .prepare(),
-    ),
-    countBetweenNe0: lazy(() =>
-      db
-        .select({ n: count() })
-        .from(karma)
-        .where(
-          and(
-            eq(karma.guildId, sql.placeholder("guildId")),
-            gt(karma.value, sql.placeholder("lo")),
-            lte(karma.value, sql.placeholder("hi")),
-            ne(karma.value, 0),
-          ),
-        )
-        .prepare(),
+    rankedSearchLimit: lazy(() =>
+      client.query<{ userId: string; value: number; rank: number }, [string, string, number]>(RANKED_SEARCH_LIMIT_SQL),
     ),
     recentVotes: lazy(() =>
-      db
-        .select({ votedAt: karmaVotes.votedAt })
-        .from(karmaVotes)
-        .where(
-          and(
-            eq(karmaVotes.guildId, sql.placeholder("guildId")),
-            eq(karmaVotes.voterId, sql.placeholder("voterId")),
-            gt(karmaVotes.votedAt, sql.placeholder("since")),
-          ),
-        )
-        .orderBy(asc(karmaVotes.votedAt))
-        .prepare(),
+      client.query<{ readonly votedAt: number }, [string, string, number]>(
+        "SELECT voted_at AS votedAt FROM karma_votes WHERE guild_id = ?1 AND voter_id = ?2 AND voted_at > ?3 ORDER BY voted_at ASC",
+      ),
     ),
     givenVotes: lazy(() =>
-      db
-        .select({ n: count() })
-        .from(karmaVotes)
-        .where(
-          and(
-            eq(karmaVotes.guildId, sql.placeholder("guildId")),
-            eq(karmaVotes.voterId, sql.placeholder("voterId")),
-            gt(karmaVotes.votedAt, sql.placeholder("since")),
-          ),
-        )
-        .prepare(),
+      client.query<{ readonly n: number }, [string, string, number]>(
+        "SELECT COUNT(*) AS n FROM karma_votes WHERE guild_id = ?1 AND voter_id = ?2 AND voted_at > ?3",
+      ),
     ),
   };
 }

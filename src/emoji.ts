@@ -14,6 +14,11 @@ export interface ParsedEmoji {
   key: string;
 }
 
+const MENTION_EMOJI = /^<(a?):(\w+):(\d+)>$/;
+const CUSTOM_EMOJI = /^(\w+):(\d+)$/;
+const UNICODE_EMOJI_CHARS = /^[^\s:<>]+$/u;
+const NON_ASCII = /[^\x00-\x7F]/;
+
 /**
  * Reads a Unicode emoji, `name:id` or `<:name:id>`. Animated custom emoji need
  * `<a:name:id>` to animate in message text. Returns undefined for anything
@@ -21,14 +26,22 @@ export interface ParsedEmoji {
  */
 export function parseEmoji(input: string): ParsedEmoji | undefined {
   const value = input.trim();
-  const mention = /^<(a?):(\w+):(\d+)>$/.exec(value);
-  if (mention) return { api: `${mention[2]}:${mention[3]}`, text: value, key: mention[3]! };
+  if (value.length === 0) return undefined;
 
-  const custom = /^(\w+):(\d+)$/.exec(value);
-  if (custom) return { api: value, text: `<:${custom[1]}:${custom[2]}>`, key: custom[2]! };
+  if (value.charCodeAt(0) === 60) {
+    const mention = MENTION_EMOJI.exec(value);
+    if (mention) return { api: `${mention[2]}:${mention[3]}`, text: value, key: mention[3]! };
+    return undefined;
+  }
+
+  if (value.includes(":")) {
+    const custom = CUSTOM_EMOJI.exec(value);
+    if (custom) return { api: value, text: `<:${custom[1]}:${custom[2]}>`, key: custom[2]! };
+    return undefined;
+  }
 
   // Every Unicode emoji has a non-ASCII code point; keycaps like 1️⃣ end in U+20E3.
-  if (/^[^\s:<>]+$/u.test(value) && /[^\x00-\x7F]/.test(value)) {
+  if (NON_ASCII.test(value) && UNICODE_EMOJI_CHARS.test(value)) {
     return { api: value, text: value, key: stripVariation(value) };
   }
   return undefined;

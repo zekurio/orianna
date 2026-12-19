@@ -1,9 +1,9 @@
 import type { BunRequest, Server } from "bun";
-import { Context, Duration, Effect, FiberSet, Layer, Result } from "effect";
-import { HttpEffect } from "effect/http";
+import { Context, Duration, Effect, FiberSet, Layer, Option, Result } from "effect";
+import { Headers as HttpHeaders, HttpEffect, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { RpcSerialization, RpcServer } from "effect/rpc";
-import { AppConfig, ConfigError, type WebConfig } from "../config.ts";
-import { type FluxerError, logFailure } from "../fluxer.ts";
+import { AppConfig, ConfigError, type LogLevelName, type WebConfig } from "../config.ts";
+import { Fluxer, type FluxerError, logFailure } from "../fluxer.ts";
 import { Guilds } from "../guilds.ts";
 import { millis, tagLogs } from "../log.ts";
 import { GuildAccess } from "../permissions/rules.ts";
@@ -11,7 +11,7 @@ import { currentSoundboard } from "../soundboard/manage.ts";
 import { Sounds } from "../soundboard/sounds.ts";
 import { appRoutes } from "./assets.ts";
 import { FluxerOAuth } from "./fluxer.ts";
-import { AuthenticationLive, CallLogLive, HandlersLive } from "./handlers.ts";
+import { AuthenticationLive, CallLogLive, cookieValue, HandlersLive } from "./handlers.ts";
 import { OAuth } from "./oauth.ts";
 import { type SignInError, WebRpcs } from "./rpc.ts";
 import { randomToken, SESSION_COOKIE, SESSION_TTL, Sessions } from "./sessions.ts";
@@ -41,7 +41,7 @@ const STARTING = "The bot is still starting. Try again in a moment.";
 /** How long a request waits for the bot to finish starting. */
 const STARTUP_WAIT_MS = 30_000;
 
-type Services = OAuth | Sessions | Guilds;
+type Services = OAuth | Sessions | Guilds | Fluxer;
 type Handler<T extends string = string> = (
   req: BunRequest<T>,
 ) => Effect.Effect<Response, FluxerError | ConfigError, Services>;
@@ -167,45 +167,80 @@ const listen = Effect.fnUntraced(function* (web: WebConfig) {
 /** Answers the web interface's requests when the config file has a `web` section. */
 export const WebServer = Layer.unwrap(
   Effect.gen(function* () {
-    const { web } = yield* AppConfig.current;
+    const { web, logLevel } = yield* AppConfig.current;
     if (!web) return Layer.empty;
-    return serve(web).pipe(
+    return serve(web, logLevel).pipe(
       Layer.provide(Layer.mergeAll(HandlersLive, AuthenticationLive, CallLogLive, RpcSerialization.layerNdjson)),
       Layer.provide(Layer.mergeAll(FluxerOAuth(web), Sessions.layer)),
     );
   }),
 );
 
-const serve = (web: WebConfig) =>
+function levelEnabled(configured: LogLevelName, level: "Info" | "Debug"): boolean {
+  if (level === "Debug") return configured === "debug";
+  return configured === "debug" || configured === "info";
+}
+
+function pathnameOf(url: string): string {
+  const scheme = url.indexOf("://");
+  const start = scheme === -1 ? 0 : url.indexOf("/", scheme + 3);
+  if (start === -1) return "/";
+  const query = url.indexOf("?", start);
+  return query === -1 ? url.slice(start) : url.slice(start, query);
+}
+
+const serve = (web: WebConfig, logLevel: LogLevelName) =>
   Layer.effectDiscard(
     Effect.gen(function* () {
       // Requests still running when the bot stops are interrupted.
       const run = yield* FiberSet.makeRuntimePromise<Services>();
       // A call that dies fails on its own instead of taking the connection's other calls with it.
-      const rpc = HttpEffect.toWebHandler(yield* RpcServer.toHttpEffect(WebRpcs, { disableFatalDefects: true }));
+      // Compress Uint8Array RPC bodies in-place inside the HTTP effect so the
+      // handler runs in one Effect fiber without copying Response bytes back out.
+      const rpcEffect = (yield* RpcServer.toHttpEffect(WebRpcs, {
+        disableFatalDefects: true,
+        disableTracing: true,
+      })).pipe(
+        Effect.flatMap((res) =>
+          Effect.map(HttpServerRequest.HttpServerRequest, (req) => compressHttpResponse(req, res)),
+        ),
+      );
+      const rpc = HttpEffect.toWebHandler(rpcEffect);
       const secure = web.publicUrl.startsWith("https:");
+      const debugHttp = levelEnabled(logLevel, "Debug");
 
       /**
        * Answers with `handler`, or a 500 when it fails, and logs the answer and
-       * how long it took at `level`.
+       * how long it took at `level` when that level is enabled.
        */
-      const route =
-        <T extends string = string>(label: string, handler: Handler<T>, level: "Info" | "Debug" = "Info") =>
-        (req: BunRequest<T>) =>
-          run(
-            handler(req).pipe(
-              Effect.catchCause((cause) =>
-                logFailure(label)(cause).pipe(Effect.as(new Response(PROBLEM, { status: 500 }))),
-              ),
+      const route = <T extends string = string>(
+        label: string,
+        handler: Handler<T>,
+        level: "Info" | "Debug" = "Info",
+      ) => {
+        const log = levelEnabled(logLevel, level);
+        return (req: BunRequest<T>) => {
+          const handled = handler(req).pipe(
+            Effect.catchCause((cause) =>
+              logFailure(label)(cause).pipe(Effect.as(new Response(PROBLEM, { status: 500 }))),
+            ),
+          );
+          if (!log) return run(handled);
+          return run(
+            handled.pipe(
               Effect.timed,
               Effect.flatMap(([duration, res]) =>
-                Effect.logWithLevel(level)(
-                  `${req.method} ${new URL(req.url).pathname} ${res.status} ${millis(duration)}`,
-                ).pipe(Effect.as(res)),
+                Effect.logWithLevel(level)(`${req.method} ${pathnameOf(req.url)} ${res.status} ${millis(duration)}`).pipe(
+                  Effect.as(res),
+                ),
               ),
               tagLogs("http"),
             ),
           );
+        };
+      };
+
+      const crossOriginResponse = () => new Response("That request came from another site.", { status: 403 });
 
       /**
        * Browsers say where a POST comes from. One from another origin is a page
@@ -214,9 +249,7 @@ const serve = (web: WebConfig) =>
       const sameOrigin =
         (handler: Handler): Handler =>
         (req) =>
-          req.headers.get("origin") === web.publicUrl
-            ? handler(req)
-            : Effect.succeed(new Response("That request came from another site.", { status: 403 }));
+          req.headers.get("origin") === web.publicUrl ? handler(req) : Effect.succeed(crossOriginResponse());
 
       const login: Handler = (req) =>
         Effect.gen(function* () {
@@ -275,9 +308,10 @@ const serve = (web: WebConfig) =>
           return new Response(null, { status: 204 });
         });
 
+      const { client } = yield* Fluxer;
       const soundAudio: Handler<typeof SOUND_AUDIO_PATH> = (req) =>
         Effect.gen(function* () {
-          const token = req.cookies.get(SESSION_COOKIE);
+          const token = cookieValue(req.headers.get("cookie"), SESSION_COOKIE);
           const userId = token ? yield* (yield* Sessions).find(token) : undefined;
           if (!userId) return new Response("Sign in to listen to sounds.", { status: 401, headers: NO_STORE });
 
@@ -290,26 +324,72 @@ const serve = (web: WebConfig) =>
             return new Response("There's no such sound.", { status: 404, headers: NO_STORE });
           }
 
-          const guilds = yield* Guilds;
-          if (!(yield* guilds.ids).includes(guildId)) {
+          const cachedGuild = client.guilds.get(guildId);
+          if (!cachedGuild) {
             return new Response("You aren't a member of this server.", { status: 403, headers: NO_STORE });
           }
+          const guilds = yield* Guilds;
           const context = yield* guilds.context(guildId);
           return yield* Effect.gen(function* () {
-            const permissions = yield* (yield* GuildAccess)
-              .permissionsOf(userId)
-              .pipe(Effect.catchTag("UserError", () => Effect.succeed(undefined)));
-            if (!permissions) {
-              return new Response("You aren't a member of this server.", { status: 403, headers: NO_STORE });
+            const cachedMember =
+              !cachedGuild.partial &&
+              (cachedGuild.ownerId === userId ||
+                (() => {
+                  const m = cachedGuild.members.get(userId);
+                  return m !== undefined && !m.user.partial;
+                })());
+            if (!cachedMember) {
+              const permissions = yield* (yield* GuildAccess)
+                .permissionsOf(userId)
+                .pipe(Effect.catchTag("UserError", () => Effect.succeed(undefined)));
+              if (!permissions) {
+                return new Response("You aren't a member of this server.", { status: 403, headers: NO_STORE });
+              }
             }
             if (!(yield* currentSoundboard)) {
               return new Response("The soundboard is off in this server.", { status: 404, headers: NO_STORE });
             }
-            const sound = yield* (yield* Sounds).withAudio(soundId);
-            if (!sound) return new Response("There's no such sound.", { status: 404, headers: NO_STORE });
-            return audioResponse(req, sound.id, sound.audio);
+            const sounds = yield* Sounds;
+            const ifNoneMatch = req.headers.get("if-none-match");
+            if (ifNoneMatch) {
+              const cachedEtag = yield* sounds.peekEtag(soundId);
+              if (cachedEtag && etagMatches(ifNoneMatch, cachedEtag)) {
+                return notModifiedAudio(cachedEtag);
+              }
+            }
+            const found = yield* sounds.audioWithEtag(soundId);
+            if (!found) return new Response("There's no such sound.", { status: 404, headers: NO_STORE });
+            return audioResponse(req, found.audio, found.etag);
           }).pipe(Effect.provideContext(context));
         });
+
+      const rpcHandler = debugHttp
+        ? route(
+            "answering the app",
+            sameOrigin((req) => Effect.promise(() => rpc(req).then((res) => compressed(req, res)))),
+            "Debug",
+          )
+        : (req: BunRequest): Promise<Response> => {
+            if (req.headers.get("origin") !== web.publicUrl) {
+              return Promise.resolve(crossOriginResponse());
+            }
+            return rpc(req).then(
+              (res) => {
+                if (res.headers.has("content-encoding")) return res;
+                const cl = res.headers.get("content-length");
+                if (cl !== null && Number(cl) < 1024) return res;
+                if (!/\bgzip\b/i.test(req.headers.get("accept-encoding") ?? "")) return res;
+                return compressed(req, res);
+              },
+              (err) =>
+                run(
+                  Effect.logError("answering the app failed", err).pipe(
+                    tagLogs("http"),
+                    Effect.as(new Response(PROBLEM, { status: 500 })),
+                  ),
+                ),
+            );
+          };
 
       // Each call in a request is logged on its own, so the request is only
       // logged at `debug`.
@@ -321,20 +401,50 @@ const serve = (web: WebConfig) =>
         login: route("starting a sign-in", login),
         callback: route("signing in", callback),
         logout: route("signing out", sameOrigin(logout)),
-        rpc: route(
-          "answering the app",
-          sameOrigin((req) => Effect.promise(() => rpc(req).then((res) => compressed(req, res)))),
-          "Debug",
-        ),
+        rpc: rpcHandler,
         soundAudio: route("loading a sound", soundAudio),
       });
     }),
   );
 
 /**
- * An answer of a call, gzipped at level 1 when it's long enough and actually
- * shrinks (skipping incompressible payloads like base64 audio). The app makes
- * each call on its own, so waiting for the whole answer holds up nothing.
+ * Compresses an in-memory `Uint8Array` Effect HTTP response directly when
+ * gzip is accepted and shrinks the body, avoiding Web `Response` round-trips.
+ */
+function compressHttpResponse(
+  req: HttpServerRequest.HttpServerRequest,
+  res: HttpServerResponse.HttpServerResponse,
+): HttpServerResponse.HttpServerResponse {
+  if (res.body._tag !== "Uint8Array") return res;
+  if (Option.isSome(HttpHeaders.get(res.headers, "content-encoding"))) return res;
+  const accept = Option.getOrUndefined(HttpHeaders.get(req.headers, "accept-encoding"));
+  if (!accept || !/\bgzip\b/i.test(accept)) return res;
+  const raw = res.body.body;
+  if (raw.byteLength < 1024) return res;
+  const gzipped = Bun.gzipSync(raw as Uint8Array<ArrayBuffer>, { level: 1 });
+  if (gzipped.byteLength >= raw.byteLength) return res;
+  const vary = Option.getOrUndefined(HttpHeaders.get(res.headers, "vary"));
+  const nextHeaders = HttpHeaders.merge(
+    res.headers,
+    HttpHeaders.fromInput({
+      "content-encoding": "gzip",
+      ...(vary && /\baccept-encoding\b/i.test(vary)
+        ? {}
+        : { vary: vary ? `${vary}, Accept-Encoding` : "Accept-Encoding" }),
+    }),
+  );
+  return HttpServerResponse.uint8Array(gzipped, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: nextHeaders,
+    cookies: res.cookies,
+    contentType: res.body.contentType,
+  });
+}
+
+/**
+ * Fallback compressor for streamed responses not already compressed inside
+ * `compressHttpResponse`.
  */
 async function compressed(req: Request, res: Response): Promise<Response> {
   if (
@@ -344,6 +454,8 @@ async function compressed(req: Request, res: Response): Promise<Response> {
   ) {
     return res;
   }
+  const cl = res.headers.get("content-length");
+  if (cl !== null && Number(cl) < 1024) return res;
   const raw = await res.bytes();
   if (raw.byteLength < 1024) return new Response(raw, res);
   const gzipped = Bun.gzipSync(raw, { level: 1 });
@@ -363,21 +475,22 @@ function backToApp(error: SignInError): Response {
   return redirect(`/?error=${error}`);
 }
 
+function notModifiedAudio(etag: string): Response {
+  return new Response(null, {
+    status: 304,
+    headers: {
+      ETag: etag,
+      "Cache-Control": AUDIO_CACHE_CONTROL,
+      Vary: "Cookie",
+    },
+  });
+}
+
 /** Serves stored Opus WebM bytes directly (already compressed) with ETag and byte-range support. */
-function audioResponse(req: Request, soundId: number, raw: Uint8Array): Response {
-  // bun:sqlite BLOBs are backed by a non-shared ArrayBuffer; narrow the view without copying.
-  const audio = new Uint8Array(raw.buffer as ArrayBuffer, raw.byteOffset, raw.byteLength);
+function audioResponse(req: Request, audio: Uint8Array<ArrayBuffer>, etag: string): Response {
   const total = audio.byteLength;
-  const etag = `"${soundId}-${total}-${Bun.hash(audio).toString(36)}"`;
   if (etagMatches(req.headers.get("if-none-match"), etag)) {
-    return new Response(null, {
-      status: 304,
-      headers: {
-        ETag: etag,
-        "Cache-Control": AUDIO_CACHE_CONTROL,
-        Vary: "Cookie",
-      },
-    });
+    return notModifiedAudio(etag);
   }
 
   const rangeHeader = req.headers.get("range");

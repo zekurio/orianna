@@ -1,5 +1,6 @@
 import { Context, Schema } from "effect";
 import { Rpc, RpcGroup, RpcMiddleware } from "effect/rpc";
+import type { GuildServices } from "../guilds.ts";
 import type { MemberPermissions } from "../permissions/rules.ts";
 
 // The calls the app makes to the bot. handlers.ts implements them and
@@ -25,6 +26,8 @@ export class CurrentMember extends Context.Service<
           readonly admin: boolean;
           /** Computed once during authentication; server-only and never serialized. */
           readonly permissions: MemberPermissions;
+          /** Resolved guild service context; server-only and never serialized. */
+          readonly context: Context.Context<GuildServices>;
         }
       | undefined;
   }
@@ -90,11 +93,11 @@ export type EmojiInfo = typeof EmojiInfo.Type;
 /** A member on the karma scoreboard. */
 export const KarmaEntry = Schema.Struct({
   /** Their place, shared with those who have as much: 1, 1, 3. */
-  rank: Schema.Number,
+  rank: Schema.Finite,
   userId: Schema.String,
   name: Schema.String,
   avatarUrl: Schema.String,
-  value: Schema.Number,
+  value: Schema.Finite,
 });
 export type KarmaEntry = typeof KarmaEntry.Type;
 
@@ -110,16 +113,16 @@ const GuildSummary = Schema.Struct({ id: Schema.String, name: Schema.String, ico
 /** The member's karma in a guild where it's on, and how voting goes there. */
 export const KarmaStanding = Schema.Struct({
   guild: GuildSummary,
-  own: Schema.Number,
+  own: Schema.Finite,
   /** Their place on the scoreboard; null at 0 karma, where nobody has one. */
-  rank: Schema.NullOr(Schema.Number),
+  rank: Schema.NullOr(Schema.Finite),
   upvotes: Schema.Array(EmojiInfo),
   downvotes: Schema.Array(EmojiInfo),
-  votesPerHour: Schema.Number,
+  votesPerHour: Schema.Finite,
   /** How many of {@link votesPerHour} the member has left right now. */
-  votesLeft: Schema.Number,
+  votesLeft: Schema.Finite,
   /** With none left, when the next one comes back, in ms since the epoch. */
-  nextVoteAt: Schema.NullOr(Schema.Number),
+  nextVoteAt: Schema.NullOr(Schema.Finite),
   /** The member is on the blocklist, so their votes don't count. */
   blocked: Schema.Boolean,
   penalty: Schema.Boolean,
@@ -127,7 +130,7 @@ export const KarmaStanding = Schema.Struct({
 export type KarmaStanding = typeof KarmaStanding.Type;
 
 /** The member's karma in a guild where it's off, kept for when it's back on. */
-export const KarmaOff = Schema.Struct({ guild: GuildSummary, own: Schema.Number, off: Schema.Literal(true) });
+export const KarmaOff = Schema.Struct({ guild: GuildSummary, own: Schema.Finite, off: Schema.Literal(true) });
 export type KarmaOff = typeof KarmaOff.Type;
 
 const KarmaRuleInput = Schema.Struct({
@@ -192,7 +195,7 @@ export const AdminSetup = Schema.Struct({
   /** Text channels, in the order the client lists them. */
   channels: Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.String, nsfw: Schema.Boolean })),
   /** Roles, highest first, @everyone left out. */
-  roles: Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.String, color: Schema.Number })),
+  roles: Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.String, color: Schema.Finite })),
   /** The server's custom emoji. */
   emojis: Schema.Array(Schema.Struct({ text: Schema.String, name: Schema.String, url: Schema.String })),
   /** Every permission a rule can name. */
@@ -203,7 +206,7 @@ export type AdminSetup = typeof AdminSetup.Type;
 /** A change to the bot settings, as `!settings log` lists it. */
 export const SettingsChangeInfo = Schema.Struct({
   /** In milliseconds since 1970. */
-  at: Schema.Number,
+  at: Schema.Finite,
   /** Null when the bot stored the first settings itself. */
   by: Schema.NullOr(Schema.Struct({ id: Schema.String, name: Schema.NullOr(Schema.String) })),
   source: Schema.Literals(["defaults", "command"]),
@@ -213,6 +216,13 @@ export type SettingsChangeInfo = typeof SettingsChangeInfo.Type;
 
 /** How many slices a sound's waveform has; see `peaks` in src/db/schema.ts. */
 export const PEAKS = 48;
+
+/**
+ * Waveform peaks from the database (`0..100` integers). Validated as an array
+ * without per-element JSON number-union transforms so large soundboard lists
+ * encode and decode without cloning thousands of elements.
+ */
+const Peaks = Schema.Unknown.pipe(Schema.refine((u): u is readonly number[] => Array.isArray(u)));
 
 /** The characters a sound's name may have: letters of any language, digits, spaces and some punctuation. */
 const SOUND_NAME = /^[\p{L}\p{M}\p{N} _.,'’!?&+()-]+$/u;
@@ -241,17 +251,17 @@ export function isSoundName(name: string): boolean {
 
 /** A sound on the soundboard. */
 export const SoundInfo = Schema.Struct({
-  id: Schema.Number,
+  id: Schema.Finite,
   name: Schema.String,
   emoji: Schema.NullOr(EmojiInfo),
-  durationMs: Schema.Number,
+  durationMs: Schema.Finite,
   /** {@link PEAKS} loudnesses from 0 to 100, left to right. */
-  peaks: Schema.Array(Schema.Number),
-  plays: Schema.Number,
+  peaks: Peaks,
+  plays: Schema.Finite,
   /** The member who added it; `name` is null once they've left the server. */
   addedBy: Schema.Struct({ id: Schema.String, name: Schema.NullOr(Schema.String) }),
   /** In ms since the epoch. */
-  addedAt: Schema.Number,
+  addedAt: Schema.Finite,
   /** The member may rename or delete it: it's their own, or they have `soundboard.manage`. */
   editable: Schema.Boolean,
 });
@@ -297,10 +307,10 @@ export const SoundboardVoice = Schema.Struct({
   /** What the bot is playing in the server right now, if anything. */
   playing: Schema.NullOr(
     Schema.Struct({
-      soundId: Schema.Number,
+      soundId: Schema.Finite,
       channelId: Schema.String,
       /** In ms since the epoch. */
-      startedAt: Schema.Number,
+      startedAt: Schema.Finite,
     }),
   ),
 });
@@ -448,12 +458,6 @@ export const WebRpcs = RpcGroup.make(
   Rpc.make("soundboard", { payload: { guildId: GuildId }, success: Soundboard }),
   /** The member's voice channel and what the bot plays, which the page asks for again and again. */
   Rpc.make("soundboardVoice", { payload: { guildId: GuildId }, success: SoundboardVoice }),
-  /** A sound's audio, WebM with Opus, for the member to listen to on their own. */
-  Rpc.make("soundAudio", {
-    payload: { guildId: GuildId, id: Schema.Number },
-    success: Schema.Uint8Array,
-    error: Refused,
-  }),
   /** Plays a sound in the member's voice channel, cutting off the one before. */
   Rpc.make("playSound", { payload: { guildId: GuildId, id: Schema.Number }, error: Refused }),
   /** Transcodes a file to a compact MP3 when the browser can't decode it for preview. */

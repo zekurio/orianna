@@ -59,6 +59,8 @@ export class CommandList extends Context.Service<CommandList, Ref.Ref<Commands>>
  * for page turns until they go idle or the scope closes.
  */
 const EMPTY_COMMANDS: ReadonlyMap<string, CommandEntry> = new Map();
+const EMPTY_ATTACHMENTS: readonly Attachment[] = [];
+const EMPTY_OPTIONS: Record<string, OptionValue> = Object.freeze({});
 
 export const makeCommandRouter = Effect.fnUntraced(function* () {
   const current = yield* CommandList;
@@ -163,14 +165,21 @@ export const makeCommandRouter = Effect.fnUntraced(function* () {
       command = entry;
     }
 
-    const options = yield* Effect.result(
-      parseOptions(command.options ?? [], input, messageAttachments(message)),
-    );
-    if (Result.isFailure(options)) {
-      return yield* base.error(`${options.failure.message}\n${usageHint(prefix, path, command)}`);
+    const optionSpecs = command.options;
+    let parsedOptions: Record<string, OptionValue>;
+    if ((!optionSpecs || optionSpecs.length === 0) && input.trim().length === 0) {
+      parsedOptions = EMPTY_OPTIONS;
+    } else {
+      const options = yield* Effect.result(
+        parseOptions(optionSpecs ?? [], input, messageAttachments(message)),
+      );
+      if (Result.isFailure(options)) {
+        return yield* base.error(`${options.failure.message}\n${usageHint(prefix, path, command)}`);
+      }
+      parsedOptions = options.success;
     }
 
-    yield* execute(path, command, { ...base, options: options.success });
+    yield* execute(path, command, { ...base, options: parsedOptions });
   });
 
   /** Shared by every adapter: runs the command and reports failures. */
@@ -342,10 +351,13 @@ const sendPaginated = Effect.fnUntraced(function* (
   }
 });
 
-function messageAttachments(message: Message): Attachment[] {
-  return [...message.attachments.values()].flatMap((a) =>
-    a.url
-      ? [{ url: a.url, filename: a.filename, contentType: a.contentType, size: a.size, linked: false }]
-      : [],
-  );
+function messageAttachments(message: Message): readonly Attachment[] {
+  if (message.attachments.size === 0) return EMPTY_ATTACHMENTS;
+  const out: Attachment[] = [];
+  for (const a of message.attachments.values()) {
+    if (a.url) {
+      out.push({ url: a.url, filename: a.filename, contentType: a.contentType, size: a.size, linked: false });
+    }
+  }
+  return out;
 }

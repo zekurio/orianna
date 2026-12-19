@@ -6,9 +6,13 @@ export class ArgumentError extends Data.TaggedError("ArgumentError")<{ readonly 
 
 const wrong = (message: string) => Effect.fail(new ArgumentError({ message }));
 
+const FIRST_WORD = /^\s*(\S+)/;
+const INTEGER_RE = /^-?\d+$/;
+const LINK_RE = /^<?(https?:\/\/[^\s<>]+)>?$/i;
+
 /** Splits off the first word. Returns null when the input is blank. */
 export function nextWord(input: string): { word: string; rest: string } | null {
-  const match = /^\s*(\S+)/.exec(input);
+  const match = FIRST_WORD.exec(input);
   if (!match) return null;
   return { word: match[1]!, rest: input.slice(match[0].length) };
 }
@@ -18,7 +22,21 @@ export function nextWord(input: string): { word: string; rest: string } | null {
  * language-specific quotes, so any double quote counts. Single quotes don't,
  * for values like `"Let's go"`.
  */
-const QUOTE = /["“”„‟«»]/;
+function isQuoteCode(code: number): boolean {
+  return (
+    code === 0x22 ||
+    code === 0x201c ||
+    code === 0x201d ||
+    code === 0x201e ||
+    code === 0x201f ||
+    code === 0xab ||
+    code === 0xbb
+  );
+}
+
+function isSpaceCode(code: number): boolean {
+  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || (code >= 0x0b && code <= 0x0c) || code === 0xa0;
+}
 
 /** A word of the input, or a quoted value; `start` and `end` index the input. */
 interface Token {
@@ -32,28 +50,36 @@ interface Token {
 
 function tokenize(input: string): Token[] {
   const tokens: Token[] = [];
+  const len = input.length;
   let i = 0;
-  while (i < input.length) {
-    if (/\s/.test(input[i]!)) {
+  while (i < len) {
+    const code = input.charCodeAt(i);
+    if (isSpaceCode(code) || (code > 0x7f && /\s/.test(input[i]!))) {
       i++;
       continue;
     }
-    if (QUOTE.test(input[i]!)) {
-      const close = input.slice(i + 1).search(QUOTE);
-      const inner = close === -1 ? input.length : i + 1 + close;
+    if (isQuoteCode(code)) {
+      let j = i + 1;
+      while (j < len && !isQuoteCode(input.charCodeAt(j))) j++;
+      const unclosed = j === len;
       tokens.push({
-        text: input.slice(i + 1, inner),
+        text: input.slice(i + 1, j),
         quoted: true,
-        unclosed: close === -1,
+        unclosed,
         start: i,
-        end: Math.min(inner + 1, input.length),
+        end: unclosed ? len : j + 1,
       });
-      i = inner + 1;
+      i = j + 1;
       continue;
     }
-    const word = /^\S+/.exec(input.slice(i))![0];
-    tokens.push({ text: word, quoted: false, unclosed: false, start: i, end: i + word.length });
-    i += word.length;
+    let j = i + 1;
+    while (j < len) {
+      const c = input.charCodeAt(j);
+      if (isSpaceCode(c) || (c > 0x7f && /\s/.test(input[j]!))) break;
+      j++;
+    }
+    tokens.push({ text: input.slice(i, j), quoted: false, unclosed: false, start: i, end: j });
+    i = j;
   }
   return tokens;
 }
@@ -72,67 +98,79 @@ export function parseOptions(
   input: string,
   attachments: readonly Attachment[],
 ): Effect.Effect<Record<string, OptionValue>, ArgumentError> {
-  return Effect.gen(function* () {
-    const options: Record<string, OptionValue> = {};
-    const tokens = tokenize(input);
+  const options: Record<string, OptionValue> = {};
+  const tokens = tokenize(input);
 
-    let wanted = specs.filter((s) => s.type === "attachment").length - attachments.length;
-    const links: Attachment[] = [];
-    const taken = new Set<Token>();
-    for (const token of tokens) {
-      if (wanted <= 0) break;
+  let attachmentSpecs = 0;
+  for (let i = 0; i < specs.length; i++) {
+    if (specs[i]!.type === "attachment") attachmentSpecs++;
+  }
+  let wanted = attachmentSpecs - attachments.length;
+  let links: Attachment[] | undefined;
+  let taken: Set<Token> | undefined;
+  let words: readonly Token[] = tokens;
+  if (wanted > 0 && tokens.length > 0) {
+    links = [];
+    taken = new Set<Token>();
+    for (let i = 0; i < tokens.length && wanted > 0; i++) {
+      const token = tokens[i]!;
       const link = token.quoted ? undefined : linkOf(token.text);
       if (!link) continue;
       links.push(link);
       taken.add(token);
       wanted--;
     }
-    const words = tokens.filter((t) => !taken.has(t));
-    let next = 0;
-    let nextAttachment = 0;
-    let nextLink = 0;
+    if (taken.size > 0) words = tokens.filter((t) => !taken!.has(t));
+    else taken = undefined;
+  }
+  let next = 0;
+  let nextAttachment = 0;
+  let nextLink = 0;
 
-    const missing = (spec: OptionSpec) =>
-      spec.required !== false ? wrong(`missing ${spec.name}`) : Effect.void;
-
-    for (const spec of specs) {
-      if (spec.type === "attachment") {
-        const file = attachments[nextAttachment++] ?? links[nextLink++];
-        if (file?.linked && spec.attachedOnly) yield* wrong(`attach ${spec.name} to the message; links aren't taken`);
-        if (file) options[spec.name] = file;
-        else yield* missing(spec);
-        continue;
-      }
-
-      if (spec.rest) {
-        const first = words[next];
-        next = words.length;
-        const text = first ? textFrom(input, first.start, taken).trim() : "";
-        if (text) options[spec.name] = text;
-        else yield* missing(spec);
-        continue;
-      }
-
-      const token = words[next++];
-      if (!token || (token.quoted && token.text === "")) {
-        yield* missing(spec);
-        continue;
-      }
-      if (token.unclosed) yield* wrong("one of the quotes isn't closed");
-      options[spec.name] = yield* convert(spec, token.text);
+  for (let i = 0; i < specs.length; i++) {
+    const spec = specs[i]!;
+    if (spec.type === "attachment") {
+      const file = attachments[nextAttachment++] ?? links?.[nextLink++];
+      if (file?.linked && spec.attachedOnly) return wrong(`attach ${spec.name} to the message; links aren't taken`);
+      if (file) options[spec.name] = file;
+      else if (spec.required !== false) return wrong(`missing ${spec.name}`);
+      continue;
     }
 
-    const extra = words[next];
-    if (extra) return yield* wrong(`unexpected argument: ${extra.text}`);
-    return options;
-  });
+    if (spec.rest) {
+      const first = words[next];
+      next = words.length;
+      const text = first ? (taken ? textFrom(input, first.start, taken) : input.slice(first.start)).trim() : "";
+      if (text) options[spec.name] = text;
+      else if (spec.required !== false) return wrong(`missing ${spec.name}`);
+      continue;
+    }
+
+    const token = words[next++];
+    if (!token || (token.quoted && token.text === "")) {
+      if (spec.required !== false) return wrong(`missing ${spec.name}`);
+      continue;
+    }
+    if (token.unclosed) return wrong("one of the quotes isn't closed");
+    if (spec.type === "integer") {
+      if (!INTEGER_RE.test(token.text)) return wrong(`${spec.name} must be a whole number`);
+      options[spec.name] = Number(token.text);
+    } else {
+      options[spec.name] = token.text;
+    }
+  }
+
+  const extra = words[next];
+  if (extra) return wrong(`unexpected argument: ${extra.text}`);
+  return Effect.succeed(options);
 }
 
 /** The input from `start` on as typed, without the links attachments took. */
 function textFrom(input: string, start: number, taken: ReadonlySet<Token>): string {
   let text = "";
   let at = start;
-  for (const token of [...taken].filter((t) => t.start >= start).sort((a, b) => a.start - b.start)) {
+  for (const token of taken) {
+    if (token.start < start) continue;
     text += input.slice(at, token.start);
     at = token.end;
   }
@@ -144,17 +182,9 @@ function textFrom(input: string, start: number, taken: ReadonlySet<Token>): stri
  * Only http(s) is recognised, so nothing like `file://` ever reaches `fetch`.
  */
 function linkOf(word: string): Attachment | undefined {
-  const url = /^<?(https?:\/\/[^\s<>]+)>?$/i.exec(word)?.[1];
+  const url = LINK_RE.exec(word)?.[1];
   if (!url || !URL.canParse(url)) return undefined;
   const { pathname, hostname } = new URL(url);
   const filename = pathname.split("/").at(-1) || hostname;
   return { url, filename, contentType: null, size: null, linked: true };
-}
-
-function convert(spec: OptionSpec, text: string): Effect.Effect<OptionValue, ArgumentError> {
-  if (spec.type === "integer") {
-    if (!/^-?\d+$/.test(text)) return wrong(`${spec.name} must be a whole number`);
-    return Effect.succeed(Number(text));
-  }
-  return Effect.succeed(text);
 }

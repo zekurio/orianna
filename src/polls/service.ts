@@ -1,4 +1,4 @@
-import { and, asc, count, countDistinct, eq, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import { Cause, Clock, Context, Duration, Effect, FiberMap, FiberSet, Layer, Queue, type Scope } from "effect";
 import type { UserError } from "../commands/command.ts";
 import { Database } from "../db/index.ts";
@@ -114,23 +114,25 @@ const makePollService = Effect.gen(function* () {
       .where(and(eq(polls.status, "open"), lte(polls.closesAt, sql.placeholder("now"))))
       .prepare(),
   );
-  const tallyCountsStmt = lazy(() =>
-    db
-      .select({ optionKey: votes.optionKey, n: count() })
-      .from(votes)
-      .where(eq(votes.pollId, sql.placeholder("pollId")))
-      .groupBy(votes.optionKey)
-      .prepare(),
-  );
-  const tallyVotersStmt = lazy(() =>
-    db
-      .select({ voters: countDistinct(votes.userId) })
-      .from(votes)
-      .where(eq(votes.pollId, sql.placeholder("pollId")))
-      .prepare(),
+  const tallyStmt = lazy(() =>
+    db.$client.query<{ readonly optionKey: string | null; readonly n: number }, [number]>(
+      `SELECT option_key AS optionKey, COUNT(*) AS n FROM votes WHERE poll_id = ?1 GROUP BY option_key
+       UNION ALL
+       SELECT NULL AS optionKey, COUNT(DISTINCT user_id) AS n FROM votes WHERE poll_id = ?1`,
+    ),
   );
   const votesByPollStmt = lazy(() =>
     db.select().from(votes).where(eq(votes.pollId, sql.placeholder("pollId"))).prepare(),
+  );
+  const deleteVoteStmt = lazy(() =>
+    db.$client.query<null, [number, string, string]>(
+      "DELETE FROM votes WHERE poll_id = ?1 AND user_id = ?2 AND option_key = ?3",
+    ),
+  );
+  const insertVoteStmt = lazy(() =>
+    db.$client.query<null, [number, string, string, number]>(
+      "INSERT INTO votes (poll_id, user_id, option_key, voted_at) VALUES (?1, ?2, ?3, ?4)",
+    ),
   );
   const closePollStmt = lazy(() =>
     db
@@ -258,12 +260,11 @@ const makePollService = Effect.gen(function* () {
   function tally(poll: Poll): Tally {
     const counts: Record<string, number> = {};
     for (const option of poll.options) counts[option.key] = 0;
-    const rows = tallyCountsStmt().all({ pollId: poll.id });
-    if (rows.length === 0) return { counts, voters: 0 };
-    for (const row of rows) {
-      if (Object.hasOwn(counts, row.optionKey)) counts[row.optionKey] = row.n;
+    let voters = 0;
+    for (const row of tallyStmt().all(poll.id)) {
+      if (row.optionKey === null) voters = row.n;
+      else if (Object.hasOwn(counts, row.optionKey)) counts[row.optionKey] = row.n;
     }
-    const voters = tallyVotersStmt().get({ pollId: poll.id })?.voters ?? 0;
     return { counts, voters };
   }
 
@@ -458,24 +459,28 @@ const makePollService = Effect.gen(function* () {
       for (const key of kept) wanted.add(`${userId}\0${key}`);
     }
 
-    const now = new Date(yield* Clock.currentTimeMillis);
-    db.transaction((tx) => {
-      for (const vote of existing) {
-        if (!wanted.delete(`${vote.userId}\0${vote.optionKey}`)) {
-          tx.delete(votes)
-            .where(
-              and(
-                eq(votes.pollId, poll.id),
-                eq(votes.userId, vote.userId),
-                eq(votes.optionKey, vote.optionKey),
-              ),
-            )
-            .run();
+    let toDelete: { readonly userId: string; readonly optionKey: string }[] | undefined;
+    for (const vote of existing) {
+      if (!wanted.delete(`${vote.userId}\0${vote.optionKey}`)) {
+        (toDelete ??= []).push(vote);
+      }
+    }
+    if (!toDelete && wanted.size === 0) return;
+
+    const nowMs = yield* Clock.currentTimeMillis;
+    const del = toDelete ? deleteVoteStmt() : undefined;
+    const ins = wanted.size > 0 ? insertVoteStmt() : undefined;
+    db.transaction(() => {
+      if (toDelete && del) {
+        for (const vote of toDelete) {
+          del.run(poll.id, vote.userId, vote.optionKey);
         }
       }
-      for (const entry of wanted) {
-        const [userId, optionKey] = entry.split("\0") as [string, string];
-        tx.insert(votes).values({ pollId: poll.id, userId, optionKey, votedAt: now }).run();
+      if (ins) {
+        for (const entry of wanted) {
+          const sep = entry.indexOf("\0");
+          ins.run(poll.id, entry.slice(0, sep), entry.slice(sep + 1), nowMs);
+        }
       }
     });
   });

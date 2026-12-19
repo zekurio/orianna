@@ -1,4 +1,4 @@
-import { and, asc, count, eq, ne, sql } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { Context, Data, Effect, Layer } from "effect";
 import { Database, type DB } from "../db/index.ts";
 import { sounds } from "../db/schema.ts";
@@ -36,6 +36,48 @@ const SUMMARY = {
   plays: sounds.plays,
 } as const;
 
+interface RawSoundSummaryRow {
+  readonly id: number;
+  readonly guild_id: string;
+  readonly name: string;
+  readonly emoji: string | null;
+  readonly duration_ms: number;
+  readonly peaks: string;
+  readonly added_by: string;
+  readonly added_at: number;
+  readonly plays: number;
+}
+
+interface RawSoundRow extends RawSoundSummaryRow {
+  readonly audio: Uint8Array;
+}
+
+function mapSummary(row: RawSoundSummaryRow): SoundSummary {
+  return {
+    id: row.id,
+    guildId: row.guild_id,
+    name: row.name,
+    emoji: row.emoji,
+    durationMs: row.duration_ms,
+    peaks: JSON.parse(row.peaks) as number[],
+    addedBy: row.added_by,
+    addedAt: new Date(row.added_at),
+    plays: row.plays,
+  };
+}
+
+function mapSound(row: RawSoundRow): Sound {
+  return {
+    ...mapSummary(row),
+    audio: Buffer.from(row.audio.buffer, row.audio.byteOffset, row.audio.byteLength),
+  };
+}
+
+/** Weak-free strong ETag computed once per stored audio payload. */
+function audioEtag(id: number, audio: Uint8Array): string {
+  return `"${id}-${audio.byteLength}-${Bun.hash(audio).toString(36)}"`;
+}
+
 export class Sounds extends Context.Service<
   Sounds,
   {
@@ -46,6 +88,12 @@ export class Sounds extends Context.Service<
     readonly byName: (name: string) => Effect.Effect<SoundSummary | undefined>;
     /** The sound with its audio, for playing it. */
     readonly withAudio: (id: number) => Effect.Effect<Sound | undefined>;
+    /** Cached HTTP ETag for `id`'s audio, if already computed since the last edit. */
+    readonly peekEtag: (id: number) => Effect.Effect<string | undefined>;
+    /** Audio bytes and cached ETag for HTTP serving without parsing waveform JSON. */
+    readonly audioWithEtag: (
+      id: number,
+    ) => Effect.Effect<{ readonly audio: Uint8Array<ArrayBuffer>; readonly etag: string } | undefined>;
     readonly add: (sound: NewSoundRow) => Effect.Effect<SoundSummary, SoundNameTaken>;
     /** Undefined when there's no such sound. */
     readonly edit: (
@@ -72,25 +120,66 @@ export class Sounds extends Context.Service<
       const db = yield* Database;
       const { id: guildId } = yield* CurrentGuild;
       const stmts = statementsFor(db);
+      // Cached per-guild list (invalidated on add/edit/remove) and ETag map
+      // (invalidated on audio edit/remove) so soundboard RPCs and HTTP 304s
+      // avoid reparsing waveform JSON or re-reading SQLite BLOBs.
+      let cachedList: SoundSummary[] | undefined;
+      const etags = new Map<number, string>();
 
       return {
-        list: Effect.sync(() => stmts.list().all({ guildId })),
+        list: Effect.sync(() => {
+          if (cachedList === undefined) {
+            cachedList = stmts.list().all(guildId).map(mapSummary);
+          }
+          return cachedList.slice();
+        }),
 
-        count: Effect.sync(() => stmts.count().get({ guildId })?.n ?? 0),
+        count: Effect.sync(() => (cachedList !== undefined ? cachedList.length : (stmts.count().get(guildId)?.n ?? 0))),
 
-        byId: (id) => Effect.sync(() => stmts.byId().get({ guildId, id })),
+        byId: (id) =>
+          Effect.sync(() => {
+            const row = stmts.byId().get(guildId, id);
+            return row ? mapSummary(row) : undefined;
+          }),
 
-        byName: (name) => Effect.sync(() => stmts.byName().get({ guildId, name })),
+        byName: (name) =>
+          Effect.sync(() => {
+            const row = stmts.byName().get(guildId, name);
+            return row ? mapSummary(row) : undefined;
+          }),
 
-        withAudio: (id) => Effect.sync(() => stmts.withAudio().get({ guildId, id })),
+        withAudio: (id) =>
+          Effect.sync(() => {
+            const row = stmts.withAudio().get(guildId, id);
+            return row ? mapSound(row) : undefined;
+          }),
+
+        peekEtag: (id) => Effect.sync(() => etags.get(id)),
+
+        audioWithEtag: (id) =>
+          Effect.sync(() => {
+            const row = stmts.audioOnly().get(guildId, id);
+            if (!row) {
+              etags.delete(id);
+              return undefined;
+            }
+            const raw = row.audio;
+            const audio = new Uint8Array(raw.buffer as ArrayBuffer, raw.byteOffset, raw.byteLength);
+            let etag = etags.get(id);
+            if (etag === undefined) {
+              etag = audioEtag(id, audio);
+              etags.set(id, etag);
+            }
+            return { audio, etag };
+          }),
 
         add: (sound) =>
           Effect.gen(function* () {
             // Everything here runs synchronously, so nothing can take the name in between.
-            if (stmts.hasName().get({ guildId, name: sound.name })) {
+            if (stmts.hasName().get(guildId, sound.name)) {
               return yield* new SoundNameTaken({ name: sound.name });
             }
-            return db
+            const inserted = db
               .insert(sounds)
               .values({
                 guildId,
@@ -105,14 +194,17 @@ export class Sounds extends Context.Service<
               })
               .returning(SUMMARY)
               .get()!;
+            cachedList = undefined;
+            etags.delete(inserted.id);
+            return inserted;
           }),
 
         edit: (id, change) =>
           Effect.gen(function* () {
-            if (stmts.nameTakenByOther().get({ guildId, name: change.name, id })) {
+            if (stmts.nameTakenByOther().get(guildId, change.name, id)) {
               return yield* new SoundNameTaken({ name: change.name });
             }
-            return db
+            const updated = db
               .update(sounds)
               .set({
                 name: change.name,
@@ -128,13 +220,33 @@ export class Sounds extends Context.Service<
               .where(and(eq(sounds.guildId, guildId), eq(sounds.id, id)))
               .returning(SUMMARY)
               .get();
+            cachedList = undefined;
+            if (change.audio) etags.delete(id);
+            return updated;
           }),
 
-        remove: (id) => Effect.sync(() => stmts.remove().get({ guildId, id }) !== undefined),
+        remove: (id) =>
+          Effect.sync(() => {
+            const removed = stmts.remove().get(guildId, id) != null;
+            if (removed) {
+              cachedList = undefined;
+              etags.delete(id);
+            }
+            return removed;
+          }),
 
         played: (id) =>
           Effect.sync(() => {
-            stmts.played().run({ guildId, id });
+            stmts.played().run(guildId, id);
+            if (cachedList !== undefined) {
+              for (let i = 0; i < cachedList.length; i++) {
+                const entry = cachedList[i]!;
+                if (entry.id === id) {
+                  cachedList[i] = { ...entry, plays: entry.plays + 1 };
+                  break;
+                }
+              }
+            }
           }),
       };
     }),
@@ -142,76 +254,55 @@ export class Sounds extends Context.Service<
 }
 
 function makeSoundStatements(db: DB) {
+  const client = db.$client;
   const lazy = <T>(build: () => T) => {
     let stmt: T | undefined;
     return () => (stmt ??= build());
   };
   return {
     list: lazy(() =>
-      db
-        .select(SUMMARY)
-        .from(sounds)
-        .where(eq(sounds.guildId, sql.placeholder("guildId")))
-        .orderBy(asc(sounds.name))
-        .prepare(),
+      client.query<RawSoundSummaryRow, [string]>(
+        "SELECT id, guild_id, name, emoji, duration_ms, peaks, added_by, added_at, plays FROM sounds WHERE guild_id = ?1 ORDER BY name ASC",
+      ),
     ),
-    count: lazy(() =>
-      db.select({ n: count() }).from(sounds).where(eq(sounds.guildId, sql.placeholder("guildId"))).prepare(),
-    ),
+    count: lazy(() => client.query<{ readonly n: number }, [string]>("SELECT COUNT(*) AS n FROM sounds WHERE guild_id = ?1")),
     byId: lazy(() =>
-      db
-        .select(SUMMARY)
-        .from(sounds)
-        .where(and(eq(sounds.guildId, sql.placeholder("guildId")), eq(sounds.id, sql.placeholder("id"))))
-        .prepare(),
+      client.query<RawSoundSummaryRow, [string, number]>(
+        "SELECT id, guild_id, name, emoji, duration_ms, peaks, added_by, added_at, plays FROM sounds WHERE guild_id = ?1 AND id = ?2",
+      ),
     ),
     byName: lazy(() =>
-      db
-        .select(SUMMARY)
-        .from(sounds)
-        .where(and(eq(sounds.guildId, sql.placeholder("guildId")), eq(sounds.name, sql.placeholder("name"))))
-        .prepare(),
+      client.query<RawSoundSummaryRow, [string, string]>(
+        "SELECT id, guild_id, name, emoji, duration_ms, peaks, added_by, added_at, plays FROM sounds WHERE guild_id = ?1 AND name = ?2",
+      ),
     ),
     hasName: lazy(() =>
-      db
-        .select({ one: sql<number>`1` })
-        .from(sounds)
-        .where(and(eq(sounds.guildId, sql.placeholder("guildId")), eq(sounds.name, sql.placeholder("name"))))
-        .prepare(),
+      client.query<{ readonly one: number }, [string, string]>(
+        "SELECT 1 AS one FROM sounds WHERE guild_id = ?1 AND name = ?2",
+      ),
     ),
     withAudio: lazy(() =>
-      db
-        .select()
-        .from(sounds)
-        .where(and(eq(sounds.guildId, sql.placeholder("guildId")), eq(sounds.id, sql.placeholder("id"))))
-        .prepare(),
+      client.query<RawSoundRow, [string, number]>(
+        "SELECT id, guild_id, name, emoji, audio, duration_ms, peaks, added_by, added_at, plays FROM sounds WHERE guild_id = ?1 AND id = ?2",
+      ),
+    ),
+    audioOnly: lazy(() =>
+      client.query<{ readonly audio: Uint8Array }, [string, number]>(
+        "SELECT audio FROM sounds WHERE guild_id = ?1 AND id = ?2",
+      ),
     ),
     nameTakenByOther: lazy(() =>
-      db
-        .select({ id: sounds.id })
-        .from(sounds)
-        .where(
-          and(
-            eq(sounds.guildId, sql.placeholder("guildId")),
-            eq(sounds.name, sql.placeholder("name")),
-            ne(sounds.id, sql.placeholder("id")),
-          ),
-        )
-        .prepare(),
+      client.query<{ readonly id: number }, [string, string, number]>(
+        "SELECT id FROM sounds WHERE guild_id = ?1 AND name = ?2 AND id != ?3",
+      ),
     ),
     remove: lazy(() =>
-      db
-        .delete(sounds)
-        .where(and(eq(sounds.guildId, sql.placeholder("guildId")), eq(sounds.id, sql.placeholder("id"))))
-        .returning({ id: sounds.id })
-        .prepare(),
+      client.query<{ readonly id: number }, [string, number]>(
+        "DELETE FROM sounds WHERE guild_id = ?1 AND id = ?2 RETURNING id",
+      ),
     ),
     played: lazy(() =>
-      db
-        .update(sounds)
-        .set({ plays: sql`${sounds.plays} + 1` })
-        .where(and(eq(sounds.guildId, sql.placeholder("guildId")), eq(sounds.id, sql.placeholder("id"))))
-        .prepare(),
+      client.query<null, [string, number]>("UPDATE sounds SET plays = plays + 1 WHERE guild_id = ?1 AND id = ?2"),
     ),
   };
 }
