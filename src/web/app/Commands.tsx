@@ -51,6 +51,25 @@ export function CommandsPage() {
 /** The element a section's link jumps to. */
 const sectionId = (title: string) => "commands-" + title.toLowerCase();
 
+interface IndexedCommand {
+  command: CommandInfo;
+  /** Precomputed lowercase searchable text: name, descriptions, permission and options. */
+  search: string;
+}
+
+interface IndexedSection {
+  title: string;
+  id: string;
+  entries: readonly IndexedCommand[];
+  commands: readonly CommandInfo[];
+}
+
+interface ShownSection {
+  title: string;
+  id: string;
+  commands: readonly CommandInfo[];
+}
+
 /**
  * The page, with the search and a link to each section along the window's
  * left edge on wide screens, and only the search above the list on narrow
@@ -64,11 +83,46 @@ function CommandBrowser(props: {
   const guild = useGuild();
   // Typing stays quick however long the list is.
   const deferred = createDeferred(() => props.query);
-  const shown = createMemo(() => {
+
+  const indexed = createMemo<readonly IndexedSection[]>(() =>
+    (props.sections ?? []).map((section) => ({
+      title: section.title,
+      id: sectionId(section.title),
+      commands: section.commands,
+      entries: section.commands.map((command) => ({
+        command,
+        search: [
+          command.name,
+          command.description,
+          command.details ?? "",
+          command.permission ?? "",
+          ...command.options.flatMap((o) => [o.name, o.description]),
+        ]
+          .join("\n")
+          .toLowerCase(),
+      })),
+    })),
+  );
+
+  const shown = createMemo<readonly ShownSection[]>(() => {
     const terms = termsOf(deferred(), guild().prefix);
-    return (props.sections ?? [])
-      .map((section) => ({ ...section, commands: section.commands.filter((c) => matches(c, terms)) }))
-      .filter((section) => section.commands.length > 0);
+    const sections = indexed();
+    if (terms.length === 0) {
+      return sections.filter((section) => section.commands.length > 0);
+    }
+    const result: ShownSection[] = [];
+    for (const section of sections) {
+      const commands: CommandInfo[] = [];
+      for (const entry of section.entries) {
+        if (terms.every((term) => entry.search.includes(term))) {
+          commands.push(entry.command);
+        }
+      }
+      if (commands.length > 0) {
+        result.push({ title: section.title, id: section.id, commands });
+      }
+    }
+    return result;
   });
 
   const sidebar = (
@@ -89,14 +143,14 @@ function CommandBrowser(props: {
       </InputGroup>
       <Show when={shown().length > 0}>
         <nav aria-label="Sections" class="hidden flex-col gap-0.5 lg:flex">
-          <For each={shown()}>
+          <For each={shown()} keyed={(section) => section.title}>
             {(section) => (
               <a
-                href={"#" + sectionId(section.title)}
+                href={"#" + section().id}
                 class="flex items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-sm text-muted-foreground no-underline hover:bg-muted hover:text-foreground"
               >
-                {section.title}
-                <span class="tabular-nums">{section.commands.length}</span>
+                {section().title}
+                <span class="tabular-nums">{section().commands.length}</span>
               </a>
             )}
           </For>
@@ -110,13 +164,13 @@ function CommandBrowser(props: {
       <Switch
         fallback={
           <div class="flex flex-col gap-8">
-            <For each={shown()}>
+            <For each={shown()} keyed={(section) => section.title}>
               {(section) => (
-                <section id={sectionId(section.title)} class="flex scroll-mt-8 flex-col gap-3">
-                  <SectionTitle>{section.title}</SectionTitle>
+                <section id={section().id} class="flex scroll-mt-8 flex-col gap-3">
+                  <SectionTitle>{section().title}</SectionTitle>
                   <Card class="gap-0 py-0">
                     <ul class="divide-y">
-                      <For each={section.commands}>
+                      <For each={section().commands}>
                         {(command) => <CommandRow command={command} />}
                       </For>
                     </ul>
@@ -228,19 +282,4 @@ function termsOf(query: string, prefix: string): string[] {
   const trimmed = query.trim().toLowerCase();
   const bare = trimmed.startsWith(prefix.toLowerCase()) ? trimmed.slice(prefix.length) : trimmed;
   return bare.split(/\s+/).filter(Boolean);
-}
-
-/** Every word is somewhere in the command: its name, what it does, its options or its permission. */
-function matches(command: CommandInfo, terms: readonly string[]): boolean {
-  if (terms.length === 0) return true;
-  const text = [
-    command.name,
-    command.description,
-    command.details ?? "",
-    command.permission ?? "",
-    ...command.options.flatMap((o) => [o.name, o.description]),
-  ]
-    .join("\n")
-    .toLowerCase();
-  return terms.every((term) => text.includes(term));
 }

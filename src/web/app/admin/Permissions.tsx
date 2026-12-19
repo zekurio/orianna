@@ -32,6 +32,11 @@ interface Target {
   label: string;
 }
 
+const SIGN_ITEMS: Target[] = [
+  { value: "+", label: "Allow" },
+  { value: "-", label: "Deny" },
+];
+
 /** Every permission, each group like `emoji.*`, and `*`, in that order. */
 function targetsOf(permissions: readonly string[]): Target[] {
   const groups = [...new Set(permissions.map((p) => p.slice(0, p.indexOf("."))))];
@@ -57,6 +62,7 @@ export function PermissionsSection(props: SectionProps) {
   const roleById = createMemo(() => new Map(props.setup.roles.map((r) => [r.id, r])));
   const roleIds = createMemo(() => Object.keys(draft.roles));
   const unlisted = createMemo(() => props.setup.roles.filter((r) => draft.roles[r.id] === undefined));
+  const unlistedItems = createMemo(() => unlisted().map((r) => ({ value: r.id, label: r.name })));
 
   // Problems shown next to a list or a rule; the card shows the rest.
   const shown = createMemo(() => {
@@ -128,7 +134,7 @@ export function PermissionsSection(props: SectionProps) {
       </For>
       <Show when={unlisted().length > 0}>
         {/* Always empty, so picking a role adds its list and the placeholder comes back. */}
-        <Select value="" onValueChange={(id) => setRole(id, [])}>
+        <Select items={unlistedItems()} value="" onValueChange={(id) => setRole(id, [])}>
           <SelectTrigger class="w-full sm:w-64" aria-label="Add rules for a role">
             <PlusIcon />
             <SelectValue placeholder="Add rules for a role" />
@@ -136,7 +142,7 @@ export function PermissionsSection(props: SectionProps) {
           <SelectContent>
             <For each={unlisted()}>
               {(role) => (
-                <SelectItem value={role.id}>
+                <SelectItem value={role.id} label={role.name}>
                   <RoleName id={role.id} role={role} />
                 </SelectItem>
               )}
@@ -178,6 +184,7 @@ function RuleList(props: {
   /** Removes the list, for a role's. */
   onRemove?: () => void;
 }) {
+  const targetValues = createMemo(() => new Set(props.targets.map((t) => t.value)));
   const used = createMemo(() => new Set(props.rules.map((r) => r.slice(1))));
   const free = createMemo(() => props.targets.filter((t) => !used().has(t.value)));
   const listProblem = () => problemAt(props.problems, props.path);
@@ -199,13 +206,16 @@ function RuleList(props: {
         {(rule, i) => {
           const sign = createMemo(() => (rule()[0] === "-" ? "-" : "+"));
           const target = createMemo(() => (rule()[0] === "+" || rule()[0] === "-" ? rule().slice(1) : rule()));
-          const known = createMemo(() => props.targets.some((t) => t.value === target()));
+          const known = createMemo(() => targetValues().has(target()));
           const problem = createMemo(() => problemAt(props.problems, `${props.path}/${i}`));
           const options = createMemo(() => props.targets.filter((t) => t.value === target() || !used().has(t.value)));
+          const optionItems = createMemo(() =>
+            !known() && target() !== "" ? [{ value: target(), label: target() }, ...options()] : options(),
+          );
           return (
             <div class="flex flex-col gap-1.5 px-4 py-2.5 sm:px-5">
               <div class="flex items-center gap-2">
-                <Select value={target()} onValueChange={(next) => set(i, `${sign()}${next}`)}>
+                <Select items={optionItems()} value={target()} onValueChange={(next) => set(i, `${sign()}${next}`)}>
                   <SelectTrigger
                     class="min-w-0 flex-1"
                     aria-label="Permission"
@@ -220,7 +230,7 @@ function RuleList(props: {
                     <For each={options()}>{(option) => <SelectItem value={option.value}>{option.label}</SelectItem>}</For>
                   </SelectContent>
                 </Select>
-                <Select value={sign()} onValueChange={(next) => set(i, `${next}${target()}`)}>
+                <Select items={SIGN_ITEMS} value={sign()} onValueChange={(next) => set(i, `${next}${target()}`)}>
                   <SelectTrigger
                     class="w-24 shrink-0"
                     aria-label="Allow or deny"

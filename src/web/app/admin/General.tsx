@@ -24,6 +24,7 @@ export function GeneralSection(props: SectionProps) {
   const id = createUniqueId();
   const names = createMemo(() => new Map(props.setup.channels.map((c) => [c.id, c.name])));
   const addable = createMemo(() => props.setup.channels.filter((c) => !draft.commandChannels.includes(c.id)));
+  const addableItems = createMemo(() => addable().map((c) => ({ value: c.id, label: `#${c.name}` })));
   const prefixProblem = createMemo(() =>
     draft.prefix.trim() === "" ? "The prefix can't be empty." : problemAt(problems(), "/prefix"),
   );
@@ -87,6 +88,7 @@ export function GeneralSection(props: SectionProps) {
           control={
             // Always empty, so picking a channel adds it and the placeholder comes back.
             <Select
+              items={addableItems()}
               value=""
               onValueChange={(channelId) => setDraft((d) => {
                 d.commandChannels.push(channelId);

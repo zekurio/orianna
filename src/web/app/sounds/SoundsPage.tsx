@@ -1,14 +1,15 @@
+import { createMenuController, type MenuController } from "@ui-sdk/solid/menu";
 import { Exit } from "effect";
 import { AsyncResult } from "effect/reactivity";
 import {
   createEffect,
   createMemo,
+  createProjection,
   createSignal,
   For,
   lazy,
   Loading,
   Match,
-  onSettled,
   Repeat,
   Show,
   Switch,
@@ -54,7 +55,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
 import { type EmojiInfo, type Soundboard, type SoundboardVoice, type SoundInfo, soundKey } from "../../rpc.ts";
-import { Api, failureMessage, SOUND_KEYS, soundboardQuery, soundboardVoiceQuery } from "../api.ts";
+import { Api, failureMessage, SOUND_KEYS, soundboardQuery } from "../api.ts";
 import { useSession } from "../App.tsx";
 import { useAtomRefresh, useAtomSet, useAtomValue } from "../atoms.ts";
 import { emojiImage } from "../emojis.ts";
@@ -83,6 +84,7 @@ import { type Progress, Waveform } from "./Waveform.tsx";
 // the dialogs for that, whose code loads only for them.
 
 const loadForms = () => import("./forms.tsx");
+const prefetchForms = () => void loadForms();
 const AddSoundForm = lazy(() => loadForms().then(({ AddSoundForm }) => ({ default: AddSoundForm })));
 const EditSoundForm = lazy(() => loadForms().then(({ EditSoundForm }) => ({ default: EditSoundForm })));
 const SoundboardSettings = lazy(() =>
@@ -91,6 +93,8 @@ const SoundboardSettings = lazy(() =>
 
 /** Who's in which voice channel changes while the page is open, so it's asked again this often. */
 const REFRESH_MS = 15_000;
+/** Minimum gap between focus/visibility-triggered voice refreshes so both events coalesce. */
+const FOCUS_COALESCE_MS = 500;
 
 /**
  * How long a sound may take to start before its pad says the bot is joining,
@@ -101,27 +105,35 @@ const JOINING_AFTER_MS = 400;
 /** With more sounds than this, a search box helps find one. */
 const SEARCH_FROM = 12;
 
-const SORTS = Object.entries({ name: "A to Z", plays: "Most played", newest: "Newest" }) as [SoundSort, string][];
+const SORT_ITEMS: { value: SoundSort; label: string }[] = [
+  { value: "name", label: "A to Z" },
+  { value: "plays", label: "Most played" },
+  { value: "newest", label: "Newest" },
+];
 
 const PADS = "grid grid-cols-2 gap-3 sm:grid-cols-[repeat(auto-fill,minmax(11rem,1fr))]";
+
+/** Live voice state is short-lived and shouldn't sit in the registry's idle cache. */
+const liveVoiceQuery = (guildId: string) =>
+  Api.query("soundboardVoice", { guildId }, { reactivityKeys: SOUND_KEYS, timeToLive: 0 });
 
 export function SoundsPage() {
   const guild = useGuild();
   const result = useAtomValue(() => soundboardQuery(guild().id));
-  const voiceResult = useAtomValue(() => soundboardVoiceQuery(guild().id));
-  const refreshVoice = useAtomRefresh(() => soundboardVoiceQuery(guild().id));
+  const voiceResult = useAtomValue(() => liveVoiceQuery(guild().id));
+  const refreshVoice = useAtomRefresh(() => liveVoiceQuery(guild().id));
   createEffect(
     () => guild().id,
     (guildId) => {
       enter(guildId);
     },
   );
-  refreshWhileOpen(refreshVoice);
 
   const board = createMemo(() => {
     const value = result();
     return AsyncResult.isSuccess(value) ? value.value : undefined;
   });
+  refreshWhileOpen(() => board()?.on === true, refreshVoice);
   /** Where the member's sounds play and what plays, once the page has asked. */
   const voice = createMemo(() => {
     const value = voiceResult();
@@ -155,12 +167,22 @@ export function SoundsPage() {
   );
 }
 
-/** Asks again every so often while the page is in view, and as soon as it comes back into view. */
-function refreshWhileOpen(refresh: () => void) {
-  onSettled(() => {
-    const visible = () => document.visibilityState === "visible";
-    const onShow = () => visible() && refresh();
-    const timer = setInterval(onShow, REFRESH_MS);
+/** Asks again every so often while the page is in view and the soundboard is on. */
+function refreshWhileOpen(enabled: () => boolean, refresh: () => void) {
+  const active = createMemo(enabled);
+  createEffect(active, (on) => {
+    if (!on) return;
+    let lastRefresh = Date.now();
+    const trigger = (coalesce: boolean) => {
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (coalesce && now - lastRefresh < FOCUS_COALESCE_MS) return;
+      lastRefresh = now;
+      refresh();
+    };
+    const onInterval = () => trigger(false);
+    const onShow = () => trigger(true);
+    const timer = setInterval(onInterval, REFRESH_MS);
     document.addEventListener("visibilitychange", onShow);
     window.addEventListener("focus", onShow);
     return () => {
@@ -211,13 +233,15 @@ function Actions(props: { board: Soundboard }) {
           variant="outline"
           class="max-sm:w-8 max-sm:px-0"
           onClick={() => openDialog({ kind: "settings" })}
+          onPointerEnter={prefetchForms}
+          onFocus={prefetchForms}
         >
           <GearSixIcon />
           <span class="max-sm:sr-only">Settings</span>
         </Button>
       </Show>
       <Show when={props.board.on && props.board.canAdd}>
-        <Button onClick={() => openDialog({ kind: "add" })} onPointerEnter={() => void loadForms()}>
+        <Button onClick={() => openDialog({ kind: "add" })} onPointerEnter={prefetchForms} onFocus={prefetchForms}>
           <PlusIcon />
           Add sound
         </Button>
@@ -261,7 +285,7 @@ function Board(props: {
           </EmptyHeader>
           <Show when={props.board.canAdd}>
             <EmptyContent>
-              <Button onClick={() => openDialog({ kind: "add" })}>
+              <Button onClick={() => openDialog({ kind: "add" })} onPointerEnter={prefetchForms} onFocus={prefetchForms}>
                 <PlusIcon />
                 Add the first sound
               </Button>
@@ -287,12 +311,12 @@ function Board(props: {
               />
             </InputGroup>
           </Show>
-          <Select value={sort()} onValueChange={(value) => setSort(value as SoundSort)}>
+          <Select items={SORT_ITEMS} value={sort()} onValueChange={(value) => setSort(value as SoundSort)}>
             <SelectTrigger class="h-9 w-40" aria-label="Sort sounds">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <For each={SORTS}>{([value, label]) => <SelectItem value={value}>{label}</SelectItem>}</For>
+              <For each={SORT_ITEMS}>{(item) => <SelectItem value={item.value}>{item.label}</SelectItem>}</For>
             </SelectContent>
           </Select>
           <Show when={props.board.canAdd}>
@@ -335,6 +359,8 @@ function Pads(props: {
   const listenTo = useListen();
   const [starting, setStarting] = createSignal<number | null>(null);
   const [joining, setJoining] = createSignal<number | null>(null);
+  const menu = createMenuController<SoundInfo>();
+  const soundById = createMemo(() => new Map(props.board.sounds.map((s) => [s.id, s])));
 
   const onPlay = async (sound: SoundInfo) => {
     if (starting() !== null) return;
@@ -350,39 +376,113 @@ function Pads(props: {
     play({ soundId: sound.id, startedAt: Date.now(), durationMs: sound.durationMs });
   };
 
-  /** How far `sound` is, when it plays for everyone or here. */
-  const progressOf = (sound: SoundInfo): Progress | null => {
+  // Keyed projections update only the 1-2 active pads instead of all N pads.
+  const activeProgress = createProjection<Record<number, Progress | undefined>>((draft) => {
     const live = props.playing;
-    if (live?.soundId === sound.id) {
-      return {
-        key: live.startedAt,
-        elapsedMs: Date.now() - live.startedAt,
-        durationMs: live.durationMs,
-        tone: "text-primary",
-      };
-    }
     const here = listening();
-    return here?.soundId === sound.id
-      ? { key: here.startedAt, elapsedMs: 0, durationMs: sound.durationMs, tone: "text-link" }
-      : null;
-  };
+    const liveId = live?.soundId;
+    const hereId = here && here.soundId !== liveId ? here.soundId : undefined;
+
+    for (const key in draft) {
+      const id = Number(key);
+      if (id !== liveId && id !== hereId) delete draft[id];
+    }
+
+    if (live) {
+      const existing = draft[live.soundId];
+      if (!existing || existing.key !== live.startedAt || existing.tone !== "text-primary") {
+        draft[live.soundId] = {
+          key: live.startedAt,
+          elapsedMs: Date.now() - live.startedAt,
+          durationMs: live.durationMs,
+          tone: "text-primary",
+        };
+      }
+    }
+
+    if (here && hereId !== undefined) {
+      const sound = soundById().get(hereId);
+      if (sound) {
+        const existing = draft[hereId];
+        if (!existing || existing.key !== here.startedAt || existing.tone !== "text-link") {
+          draft[hereId] = {
+            key: here.startedAt,
+            elapsedMs: 0,
+            durationMs: sound.durationMs,
+            tone: "text-link",
+          };
+        }
+      } else {
+        delete draft[hereId];
+      }
+    }
+  }, {});
+
+  const activeJoining = createProjection<Record<number, boolean | undefined>>((draft) => {
+    const id = joining();
+    for (const key in draft) {
+      if (Number(key) !== id) delete draft[Number(key)];
+    }
+    if (id !== null) draft[id] = true;
+  }, {});
 
   return (
-    <ul class={PADS}>
-      {/* Keyed by ID, so a refresh doesn't start a running sweep over. */}
-      <For each={props.sounds} keyed={(sound) => sound.id}>
-        {(sound) => (
-          <Pad
-            sound={sound()}
-            progress={progressOf(sound())}
-            joining={joining() === sound().id}
-            disabled={!props.board.canPlay}
-            onPlay={() => onPlay(sound())}
-            onListen={() => listenTo(sound())}
-          />
-        )}
-      </For>
-    </ul>
+    <>
+      {/* Mounted before the pad list so each pad trigger binds to the one shared menu directly. */}
+      <DropdownMenu controller={menu}>
+        <DropdownMenuContent align="end" class="w-52">
+          {(state) => (
+            <Show when={state.payload as SoundInfo | undefined}>
+              {(target) => (
+                <>
+                  <DropdownMenuLabel class="font-normal text-muted-foreground">
+                    Added by {target().addedBy.name ?? "a former member"}
+                  </DropdownMenuLabel>
+                  <DropdownMenuItem onSelect={() => listenTo(target())}>
+                    <HeadphonesIcon />
+                    Listen here
+                  </DropdownMenuItem>
+                  <Show when={target().editable}>
+                    <DropdownMenuItem
+                      onPointerEnter={prefetchForms}
+                      onFocus={prefetchForms}
+                      onSelect={() => openDialog({ kind: "edit", sound: target() })}
+                    >
+                      <PencilSimpleIcon />
+                      Edit
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      variant="destructive"
+                      onSelect={() => openDialog({ kind: "remove", sound: target() })}
+                    >
+                      <TrashIcon />
+                      Delete
+                    </DropdownMenuItem>
+                  </Show>
+                </>
+              )}
+            </Show>
+          )}
+        </DropdownMenuContent>
+      </DropdownMenu>
+      <ul class={PADS}>
+        {/* Keyed by ID, so a refresh doesn't start a running sweep over. */}
+        <For each={props.sounds} keyed={(sound) => sound.id}>
+          {(sound) => (
+            <Pad
+              sound={sound()}
+              progress={activeProgress[sound().id] ?? null}
+              joining={activeJoining[sound().id] === true}
+              disabled={!props.board.canPlay}
+              menu={menu}
+              onPlay={() => onPlay(sound())}
+              onListen={() => listenTo(sound())}
+            />
+          )}
+        </For>
+      </ul>
+    </>
   );
 }
 
@@ -391,6 +491,7 @@ function Pad(props: {
   progress: Progress | null;
   joining: boolean;
   disabled: boolean;
+  menu: MenuController<SoundInfo>;
   onPlay: () => void;
   onListen: () => void;
 }) {
@@ -425,38 +526,20 @@ function Pad(props: {
           </Show>
         </span>
       </button>
-      <DropdownMenu>
-        <DropdownMenuTrigger
-          class={buttonVariants({
-            variant: "ghost",
-            size: "icon-sm",
-            className: "absolute top-2 right-2 text-muted-foreground",
-          })}
-          aria-label={`More for ${props.sound.name}`}
-        >
-          <DotsThreeIcon />
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" class="w-52">
-          <DropdownMenuLabel class="font-normal text-muted-foreground">
-            Added by {props.sound.addedBy.name ?? "a former member"}
-          </DropdownMenuLabel>
-          <DropdownMenuItem onSelect={props.onListen}>
-            <HeadphonesIcon />
-            Listen here
-          </DropdownMenuItem>
-          <Show when={props.sound.editable}>
-            <DropdownMenuItem onSelect={() => openDialog({ kind: "edit", sound: props.sound })}>
-              <PencilSimpleIcon />
-              Edit
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem variant="destructive" onSelect={() => openDialog({ kind: "remove", sound: props.sound })}>
-              <TrashIcon />
-              Delete
-            </DropdownMenuItem>
-          </Show>
-        </DropdownMenuContent>
-      </DropdownMenu>
+      <DropdownMenuTrigger
+        controller={props.menu}
+        payload={props.sound}
+        class={buttonVariants({
+          variant: "ghost",
+          size: "icon-sm",
+          className: "absolute top-2 right-2 text-muted-foreground",
+        })}
+        aria-label={`More for ${props.sound.name}`}
+        onPointerEnter={() => props.sound.editable && prefetchForms()}
+        onFocus={() => props.sound.editable && prefetchForms()}
+      >
+        <DotsThreeIcon />
+      </DropdownMenuTrigger>
     </li>
   );
 }
@@ -476,17 +559,20 @@ function Emoji(props: { emoji: EmojiInfo }) {
 
 /** One audio element for listening in the browser, so starting a sound stops the last one. */
 const speaker = typeof Audio === "undefined" ? undefined : new Audio();
-/** Each sound's audio, fetched once, as an object URL. */
-const fetched = new Map<string, Promise<string | null>>();
+/** Bumped only for sounds whose audio was replaced in this visit, busting browser HTTP cache. */
+const audioVersions = new Map<string, number>();
 
-/** Drops cached browser audio after a sound's audio is edited or replaced. */
-function dropCachedAudio(guildId: string, soundId: number): void {
+/** Binary HTTP URL for a sound's Opus WebM audio. */
+export function soundAudioUrl(guildId: string, soundId: number): string {
+  const base = `/api/guilds/${encodeURIComponent(guildId)}/sounds/${soundId}/audio`;
+  const version = audioVersions.get(`${guildId}:${soundId}`);
+  return version ? `${base}?v=${version}` : base;
+}
+
+/** Stops browser playback and busts the HTTP cache after a sound's audio is replaced. */
+function invalidateSoundAudio(guildId: string, soundId: number): void {
   const key = `${guildId}:${soundId}`;
-  const existing = fetched.get(key);
-  if (existing) {
-    fetched.delete(key);
-    void existing.then((url) => url && URL.revokeObjectURL(url));
-  }
+  audioVersions.set(key, (audioVersions.get(key) ?? 0) + 1);
   if (listening()?.soundId === soundId) {
     speaker?.pause();
     listen(null);
@@ -496,33 +582,30 @@ function dropCachedAudio(guildId: string, soundId: number): void {
 /** Plays a sound in the browser, for the member only. */
 function useListen() {
   const guild = useGuild();
-  const load = useAtomSet(Api.mutation("soundAudio"), { mode: "promiseExit" });
+  let playTicket = 0;
 
   return async (sound: SoundInfo) => {
     if (!speaker) return;
-    const guildId = guild().id;
-    const key = `${guildId}:${sound.id}`;
-    let url = fetched.get(key);
-    if (!url) {
-      url = load({ payload: { guildId, id: sound.id } }).then((exit) => {
-        if (Exit.isFailure(exit)) {
-          fetched.delete(key);
-          toast.error(failureMessage(exit.cause));
-          return null;
-        }
-        return URL.createObjectURL(new Blob([exit.value as Uint8Array<ArrayBuffer>], { type: "audio/webm" }));
-      });
-      fetched.set(key, url);
-    }
-    const src = await url;
-    if (!src) return;
+    const ticket = ++playTicket;
+    const url = soundAudioUrl(guild().id, sound.id);
+    const fullUrl = new URL(url, window.location.origin).href;
     speaker.pause();
-    speaker.src = src;
-    speaker.onended = () => listen(null);
+    if (speaker.src !== fullUrl || speaker.error) {
+      speaker.src = url;
+    } else {
+      speaker.currentTime = 0;
+    }
+    speaker.onended = () => {
+      if (ticket === playTicket) listen(null);
+    };
     try {
       await speaker.play();
-      listen({ soundId: sound.id, startedAt: Date.now() });
-    } catch {
+      if (ticket === playTicket) {
+        listen({ soundId: sound.id, startedAt: Date.now() });
+      }
+    } catch (error) {
+      if (ticket !== playTicket) return;
+      if (error instanceof DOMException && error.name === "AbortError") return;
       toast.error("Your browser can't play this sound.");
     }
   };
@@ -539,8 +622,6 @@ const TITLES: Record<FormDialog["kind"], string> = {
 /** The dialogs for adding, editing and deleting sounds, and for the settings. */
 function Dialogs(props: { board: Soundboard }) {
   const guild = useGuild();
-  // The forms' code loads with the page, so a dialog opens without a wait.
-  onSettled(() => void loadForms());
   const open = () => {
     const current = dialog();
     return current !== null && current.kind !== "remove";
@@ -577,7 +658,7 @@ function Dialogs(props: { board: Soundboard }) {
                         <EditSoundForm
                           board={props.board}
                           sound={sound()}
-                          onAudioChanged={(id) => dropCachedAudio(guild().id, id)}
+                          onAudioChanged={(id) => invalidateSoundAudio(guild().id, id)}
                           onDone={closeDialog}
                         />
                       )}
@@ -614,6 +695,10 @@ function RemoveDialog() {
     const exit = await remove({ payload: { guildId: guild().id, id: target.id }, reactivityKeys: SOUND_KEYS });
     setBusy(false);
     if (Exit.isFailure(exit)) return toast.error(failureMessage(exit.cause));
+    if (listening()?.soundId === target.id) {
+      speaker?.pause();
+      listen(null);
+    }
     toast.success(`Deleted ${target.name}`);
     closeDialog();
   };
@@ -653,7 +738,7 @@ function Off(props: { canManage: boolean }) {
       </EmptyHeader>
       <Show when={props.canManage}>
         <EmptyContent>
-          <Button onClick={() => openDialog({ kind: "settings" })} onPointerEnter={() => void loadForms()}>
+          <Button onClick={() => openDialog({ kind: "settings" })} onPointerEnter={prefetchForms} onFocus={prefetchForms}>
             <GearSixIcon />
             Set up the soundboard
           </Button>

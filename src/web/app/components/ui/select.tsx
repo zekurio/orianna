@@ -11,7 +11,7 @@ import {
   SelectValue as SelectValuePrimitive,
   type SelectProps as SelectPrimitiveProps,
 } from "@ui-sdk/solid/select";
-import { omit } from "solid-js";
+import { type Accessor, createContext, omit, useContext } from "solid-js";
 import { cn } from "cn";
 import { CaretDownIcon, CheckIcon } from "@/components/icons";
 
@@ -27,21 +27,26 @@ type SelectProps = Omit<
   onValueChange?: (value: string) => void;
 };
 
+/** Whether the enclosing `<Select>` resolves labels from `items` or `itemToLabel`. */
+const SelectHasItemsContext = createContext<Accessor<boolean>>(() => false);
+
 /** A list of choices that opens over the page, so nothing has to wrap it. */
 function Select(props: SelectProps) {
   const rest = omit(props, "value", "defaultValue", "onValueChange");
   return (
-    <SelectPrimitive
-      // An empty string is nothing chosen, so the placeholder shows. Someone
-      // adding an option starts from `value=""`.
-      value={props.value === "" ? null : props.value}
-      defaultValue={props.defaultValue === "" ? null : props.defaultValue}
-      {...rest}
-      onValueChange={(value) => {
-        // Callers only hear of a choice, not of clearing one.
-        if (value !== null) props.onValueChange?.(value);
-      }}
-    />
+    <SelectHasItemsContext value={() => props.items !== undefined || props.itemToLabel !== undefined}>
+      <SelectPrimitive
+        // An empty string is nothing chosen, so the placeholder shows. Someone
+        // adding an option starts from `value=""`.
+        value={props.value === "" ? null : props.value}
+        defaultValue={props.defaultValue === "" ? null : props.defaultValue}
+        {...rest}
+        onValueChange={(value) => {
+          // Callers only hear of a choice, not of clearing one.
+          if (value !== null) props.onValueChange?.(value);
+        }}
+      />
+    </SelectHasItemsContext>
   );
 }
 
@@ -92,6 +97,7 @@ type SelectContentProps = ComponentProps<typeof SelectContentPrimitive> & {
 };
 
 function SelectContent(props: SelectContentProps) {
+  const hasItems = useContext(SelectHasItemsContext);
   const itemAligned = () => props.position === "item-aligned";
   const rest = omit(
     props,
@@ -107,10 +113,10 @@ function SelectContent(props: SelectContentProps) {
       align={props.align ?? "start"}
       alignItemWithTrigger={itemAligned()}
       data-align-trigger={itemAligned() ? "true" : undefined}
-      // The select reads an item's label from the list, so it stays in the
-      // page while closed: otherwise a value chosen before the list ever
-      // opened shows as its raw value instead of its label.
-      keepMounted={props.keepMounted ?? true}
+      // Callers that supply `items` or `itemToLabel` resolve closed labels
+      // directly without mounting hidden option DOM. Keep mounting closed lists
+      // only for callers that still resolve labels from children.
+      keepMounted={props.keepMounted ?? !hasItems()}
       class={cn(
         "relative z-50 max-h-(--available-height) min-w-[max(9rem,var(--anchor-width))] origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-lg bg-popover text-popover-foreground shadow-md ring-1 ring-foreground/10 duration-100 data-[align-trigger=true]:animate-none data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
         !itemAligned() &&

@@ -38,6 +38,9 @@ const TABS: { page: string; label: string; icon: Icon }[] = [
 /** Settings for the whole guild, for its owner and members with Administrator. */
 const ADMIN_TAB = { page: "/admin", label: "Admin", icon: ShieldStarIcon };
 
+/** Stable list with the admin tab appended, so `<For>` keeps tab links mounted across routes. */
+const ALL_TABS = [...TABS, ADMIN_TAB];
+
 /**
  * The guild the tabs lead to: the page's, or outside a guild, like on the
  * profile, the last one looked at.
@@ -48,18 +51,13 @@ function useTabGuild(): Accessor<GuildInfo | undefined> {
   return createMemo(() => current() ?? homeGuild(session().guilds, lastGuild()));
 }
 
-/** The tabs of `guild`, and whether each is the page at `path`. */
-function tabsOf(guild: GuildInfo, path: string) {
-  const page = parseGuildPath(path)?.page;
-  return (guild.admin ? [...TABS, ADMIN_TAB] : TABS).map((tab) => ({
-    ...tab,
-    to: guildPath(guild.id, tab.page),
-    here: page === tab.page || page?.startsWith(`${tab.page}/`) === true,
-  }));
+function isTabPage(page: string | undefined, tabPage: string): boolean {
+  return page === tabPage || page?.startsWith(`${tabPage}/`) === true;
 }
 
 export function Header(props: { path: string }) {
   const guild = useTabGuild();
+  const currentPage = createMemo(() => parseGuildPath(props.path)?.page);
   return (
     <header class="z-10 shrink-0 border-b bg-background pt-[env(safe-area-inset-top)]">
       {/* The full width, unlike the pages, so the tabs have room to grow. On
@@ -82,22 +80,26 @@ export function Header(props: { path: string }) {
         <nav class="flex shrink-0 gap-1 self-stretch max-lg:hidden" aria-label="Pages">
           <Show when={guild()}>
             {(current) => (
-              <For each={tabsOf(current(), props.path)}>
-                {({ to, here, label, icon: TabIcon }) => (
-                  <Link
-                    to={to}
-                    aria-current={here ? "page" : undefined}
-                    class={cn(
-                      "relative flex items-center gap-2 px-3.5 font-heading text-[1.0625rem]/6 font-medium no-underline",
-                      here
-                        ? "text-primary after:absolute after:inset-x-3.5 after:bottom-0 after:h-1 after:rounded-t after:bg-primary"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                  >
-                    <TabIcon weight={here ? "fill" : undefined} />
-                    {label}
-                  </Link>
-                )}
+              <For each={current().admin ? ALL_TABS : TABS}>
+                {(tab) => {
+                  const TabIcon = tab.icon;
+                  const here = createMemo(() => isTabPage(currentPage(), tab.page));
+                  return (
+                    <Link
+                      to={guildPath(current().id, tab.page)}
+                      aria-current={here() ? "page" : undefined}
+                      class={cn(
+                        "relative flex items-center gap-2 px-3.5 font-heading text-[1.0625rem]/6 font-medium no-underline",
+                        here()
+                          ? "text-primary after:absolute after:inset-x-3.5 after:bottom-0 after:h-1 after:rounded-t after:bg-primary"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <TabIcon weight={here() ? "fill" : undefined} />
+                      {tab.label}
+                    </Link>
+                  );
+                }}
               </For>
             )}
           </Show>
@@ -111,6 +113,7 @@ export function Header(props: { path: string }) {
 /** The tabs on narrow screens: a bar along the bottom, within reach of a thumb. */
 export function TabBar(props: { path: string }) {
   const guild = useTabGuild();
+  const currentPage = createMemo(() => parseGuildPath(props.path)?.page);
   return (
     <Show when={guild()}>
       {(current) => (
@@ -118,22 +121,26 @@ export function TabBar(props: { path: string }) {
           class="z-10 flex shrink-0 border-t bg-background px-1 pb-[env(safe-area-inset-bottom)] lg:hidden"
           aria-label="Pages"
         >
-          <For each={tabsOf(current(), props.path)}>
-            {({ to, here, label, icon: TabIcon }) => (
-              <Link
-                to={to}
-                aria-current={here ? "page" : undefined}
-                class={cn(
-                  "relative flex h-16 min-w-0 flex-1 flex-col items-center justify-center gap-1 font-heading text-[0.8125rem]/4 font-medium no-underline [-webkit-tap-highlight-color:transparent]",
-                  here
-                    ? "text-primary before:absolute before:top-0 before:left-1/2 before:h-1 before:w-12 before:-translate-x-1/2 before:rounded-b before:bg-primary"
-                    : "text-muted-foreground active:text-foreground",
-                )}
-              >
-                <TabIcon size="1.5rem" weight={here ? "fill" : undefined} />
-                <span class="max-w-full truncate">{label}</span>
-              </Link>
-            )}
+          <For each={current().admin ? ALL_TABS : TABS}>
+            {(tab) => {
+              const TabIcon = tab.icon;
+              const here = createMemo(() => isTabPage(currentPage(), tab.page));
+              return (
+                <Link
+                  to={guildPath(current().id, tab.page)}
+                  aria-current={here() ? "page" : undefined}
+                  class={cn(
+                    "relative flex h-16 min-w-0 flex-1 flex-col items-center justify-center gap-1 font-heading text-[0.8125rem]/4 font-medium no-underline [-webkit-tap-highlight-color:transparent]",
+                    here()
+                      ? "text-primary before:absolute before:top-0 before:left-1/2 before:h-1 before:w-12 before:-translate-x-1/2 before:rounded-b before:bg-primary"
+                      : "text-muted-foreground active:text-foreground",
+                  )}
+                >
+                  <TabIcon size="1.5rem" weight={here() ? "fill" : undefined} />
+                  <span class="max-w-full truncate">{tab.label}</span>
+                </Link>
+              );
+            }}
           </For>
         </nav>
       )}

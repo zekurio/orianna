@@ -31,6 +31,13 @@ type Config = { channelId: string; menus: Menu[] };
 /** A menu's channel when it uses the default one; Select can't take an empty value. */
 const DEFAULT_CHANNEL = "default";
 
+const MODE_ITEMS = [
+  { value: "multi", label: "Any number of roles" },
+  { value: "single", label: "One at a time" },
+];
+
+type SelectItemOption = { value: string; label: string };
+
 /** A message can carry 30 different reactions. */
 const MAX_OPTIONS = 30;
 
@@ -73,6 +80,10 @@ export function RoleMenusSection(props: SectionProps) {
   );
   const { save, busy, problems } = useSave("role menus");
   const id = createUniqueId();
+  const roleItems = createMemo<SelectItemOption[]>(() =>
+    props.setup.roles.map((r) => ({ value: r.id, label: `@${r.name}` })),
+  );
+  const roleIds = createMemo(() => new Set(props.setup.roles.map((r) => r.id)));
 
   const turn = (on: boolean) =>
     setDraft((d) => {
@@ -149,6 +160,8 @@ export function RoleMenusSection(props: SectionProps) {
                   menu={menu()}
                   at={`${ROOT}/menus/${i}`}
                   setup={props.setup}
+                  roleItems={roleItems()}
+                  roleIds={roleIds()}
                   problems={problems()}
                   onChange={(next) => setMenu(i, next)}
                   onRemove={() =>
@@ -185,6 +198,8 @@ function MenuEditor(props: {
   /** Its path in the settings, like `/roleMenus/menus/0`. */
   at: string;
   setup: SectionProps["setup"];
+  roleItems: SelectItemOption[];
+  roleIds: ReadonlySet<string>;
   problems: Problems;
   onChange: (menu: Menu) => void;
   onRemove: () => void;
@@ -281,6 +296,7 @@ function MenuEditor(props: {
         problem={problem("mode")}
         control={
           <Select
+            items={MODE_ITEMS}
             value={props.menu.mode}
             onValueChange={(mode) => props.onChange({ ...props.menu, mode: mode as Menu["mode"] })}
           >
@@ -319,6 +335,8 @@ function MenuEditor(props: {
                 option={option()}
                 at={`${props.at}/options/${j}`}
                 setup={props.setup}
+                roleItems={props.roleItems}
+                roleIds={props.roleIds}
                 problems={props.problems}
                 onChange={(next) => setOption(j, next)}
                 onRemove={() => props.onChange({ ...props.menu, options: props.menu.options.filter((_, k) => k !== j) })}
@@ -345,6 +363,8 @@ function OptionRow(props: {
   option: Option;
   at: string;
   setup: SectionProps["setup"];
+  roleItems: SelectItemOption[];
+  roleIds: ReadonlySet<string>;
   problems: Problems;
   onChange: (option: Option) => void;
   onRemove: () => void;
@@ -352,7 +372,12 @@ function OptionRow(props: {
   const id = createUniqueId();
   const problem = (key: string) => problemAt(props.problems, `${props.at}/${key}`);
   const invalid = (key: string) => problem(key) !== undefined;
-  const known = () => props.setup.roles.some((r) => r.id === props.option.roleId);
+  const known = () => props.roleIds.has(props.option.roleId);
+  const items = createMemo<SelectItemOption[]>(() =>
+    !known() && props.option.roleId !== ""
+      ? [{ value: props.option.roleId, label: "Unknown role" }, ...props.roleItems]
+      : props.roleItems,
+  );
 
   return (
     <li class="grid gap-3 sm:grid-cols-[12rem_minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-start">
@@ -374,7 +399,11 @@ function OptionRow(props: {
         <FieldLabel for={`${id}-role`} class="sm:sr-only">
           Role
         </FieldLabel>
-        <Select value={props.option.roleId} onValueChange={(roleId) => props.onChange({ ...props.option, roleId })}>
+        <Select
+          items={items()}
+          value={props.option.roleId}
+          onValueChange={(roleId) => props.onChange({ ...props.option, roleId })}
+        >
           <SelectTrigger id={`${id}-role`} class="w-full" aria-invalid={invalid("roleId") ? "true" : undefined}>
             <SelectValue placeholder="Pick a role" />
           </SelectTrigger>
@@ -431,8 +460,15 @@ function ChannelSelect(props: {
   onChange: (channelId: string) => void;
 }) {
   const known = () => props.value === DEFAULT_CHANNEL || props.channels.some((c) => c.id === props.value);
+  const items = createMemo<SelectItemOption[]>(() => {
+    const list: SelectItemOption[] = [];
+    if (props.withDefault) list.push({ value: DEFAULT_CHANNEL, label: "Default channel" });
+    if (!known() && props.value !== "") list.push({ value: props.value, label: "A channel you can't see" });
+    for (const channel of props.channels) list.push({ value: channel.id, label: `#${channel.name}` });
+    return list;
+  });
   return (
-    <Select value={props.value} onValueChange={(channelId) => props.onChange(channelId)}>
+    <Select items={items()} value={props.value} onValueChange={(channelId) => props.onChange(channelId)}>
       <SelectTrigger id={props.id} class="w-full sm:w-56">
         <SelectValue placeholder="Pick a channel" />
       </SelectTrigger>
