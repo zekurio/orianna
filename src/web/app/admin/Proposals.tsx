@@ -75,6 +75,17 @@ export function ProposalsSection(props: SectionProps) {
       (draft.polls !== undefined && pollsProblems(draft.polls).length > 0),
   );
   const known = createMemo(() => new Set(props.setup.channels.map((c) => c.id)));
+  const channelItems = createMemo(() => {
+    const list = [{ value: NO_CHANNEL, label: "None" }];
+    const channelId = draft.pollsChannelId;
+    if (channelId && !known().has(channelId)) {
+      list.push({ value: channelId, label: "A channel the bot can't see" });
+    }
+    for (const channel of props.setup.channels) {
+      list.push({ value: channel.id, label: `#${channel.name}` });
+    }
+    return list;
+  });
 
   return (
     <SettingsForm
@@ -111,6 +122,7 @@ export function ProposalsSection(props: SectionProps) {
           problem={channelProblem()}
           control={
             <Select
+              items={channelItems()}
               value={draft.pollsChannelId ?? NO_CHANNEL}
               onValueChange={(value) =>
                 setDraft((d) => {

@@ -1,12 +1,12 @@
 import type { Message } from "@fluxerjs/core";
 import { Cause, Context, Duration, Effect, Layer, Queue, Ref, Result, type Scope, Stream } from "effect";
-import type { AppConfig } from "../config.ts";
+import type { AppConfig, BotSettings } from "../config.ts";
 import { type Fluxer, type FluxerError, logFailure, request } from "../fluxer.ts";
 import { appendFooter, type MessageBody } from "../messages/body.ts";
 import { editOptions, REPLY_MENTION, sendOptions } from "../messages/fluxer.ts";
 import { Guilds } from "../guilds.ts";
 import { GuildAccess } from "../permissions/rules.ts";
-import { Settings } from "../settings/settings.ts";
+import { Settings, SettingsStore } from "../settings/settings.ts";
 import {
   type Attachment,
   type Command,
@@ -58,8 +58,14 @@ export class CommandList extends Context.Service<CommandList, Ref.Ref<Commands>>
  * Commands run with their guild's services. Paginated replies keep listening
  * for page turns until they go idle or the scope closes.
  */
+const EMPTY_COMMANDS: ReadonlyMap<string, CommandEntry> = new Map();
+const EMPTY_ATTACHMENTS: readonly Attachment[] = [];
+const EMPTY_OPTIONS: Record<string, OptionValue> = Object.freeze({});
+
 export const makeCommandRouter = Effect.fnUntraced(function* () {
   const current = yield* CommandList;
+  const settingsStore = yield* SettingsStore;
+  const guildCommands = new Map<string, ReadonlyMap<string, CommandEntry>>();
   const setCommands = (guildId: string, list: readonly CommandEntry[]) =>
     Effect.suspend(() => {
       const next = new Map<string, CommandEntry>();
@@ -74,42 +80,69 @@ export const makeCommandRouter = Effect.fnUntraced(function* () {
         }
         next.set(entry.name, entry);
       }
+      guildCommands.set(guildId, next);
       return Ref.update(current, (all) => new Map(all).set(guildId, next));
     });
   const removeGuild = (guildId: string) =>
-    Ref.update(current, (all) => {
-      const next = new Map(all);
-      next.delete(guildId);
-      return next;
+    Effect.suspend(() => {
+      guildCommands.delete(guildId);
+      return Ref.update(current, (all) => {
+        const next = new Map(all);
+        next.delete(guildId);
+        return next;
+      });
     });
   const context = yield* Effect.context<AppConfig | Fluxer | Guilds>();
+  const guilds = yield* Guilds;
   const scope = yield* Effect.scope;
 
+  type MatchedCommand = {
+    readonly settings: BotSettings;
+    readonly entry: CommandEntry;
+    readonly rest: string;
+  };
+
   /** Runs the message's command in its guild, if it is one. */
-  const handleMessage = Effect.fnUntraced(function* (message: Message) {
-    if (message.author.bot || !message.guildId) return;
-    const commands = (yield* Ref.get(current)).get(message.guildId);
-    if (!commands) return;
-    const guild = yield* (yield* Guilds).context(message.guildId).pipe(
+  const handleMessage = Effect.fnUntraced(function* (
+    message: Message,
+    commands: ReadonlyMap<string, CommandEntry>,
+    matched?: MatchedCommand,
+  ) {
+    const guild = yield* guilds.context(message.guildId!).pipe(
       // The guild's commands are only set once its services are built.
       Effect.orDie,
     );
-    yield* handleIn(message, commands).pipe(Effect.provideContext(guild));
+    yield* handleIn(message, commands, matched).pipe(Effect.provideContext(guild));
   });
 
-  const handleIn = Effect.fnUntraced(function* (message: Message, commands: ReadonlyMap<string, CommandEntry>) {
-    const { prefix, commandChannels } = yield* Settings.current;
-    if (!message.content.startsWith(prefix) || !takesCommands(message, commandChannels)) return;
+  const handleIn = Effect.fnUntraced(function* (
+    message: Message,
+    commands: ReadonlyMap<string, CommandEntry>,
+    matched?: MatchedCommand,
+  ) {
+    const currentSettings = yield* Settings.current;
+    let prefix: string;
+    let entry: CommandEntry;
+    let input: string;
+    if (matched && currentSettings === matched.settings) {
+      prefix = matched.settings.prefix;
+      entry = matched.entry;
+      input = matched.rest;
+    } else {
+      prefix = currentSettings.prefix;
+      if (!message.content.startsWith(prefix) || !takesCommands(message, currentSettings.commandChannels)) return;
 
-    const first = nextWord(message.content.slice(prefix.length));
-    if (!first) return;
-    const entry = commands.get(first.word.toLowerCase());
-    if (!entry) return;
+      const first = nextWord(message.content.slice(prefix.length));
+      if (!first) return;
+      const found = commands.get(first.word.toLowerCase());
+      if (!found) return;
+      entry = found;
+      input = first.rest;
+    }
 
     const base = messageContext(message, scope);
     let command: Command;
     let path = entry.name;
-    let input = first.rest;
 
     if (isGroup(entry)) {
       const second = nextWord(input);
@@ -132,14 +165,21 @@ export const makeCommandRouter = Effect.fnUntraced(function* () {
       command = entry;
     }
 
-    const options = yield* Effect.result(
-      parseOptions(command.options ?? [], input, messageAttachments(message)),
-    );
-    if (Result.isFailure(options)) {
-      return yield* base.error(`${options.failure.message}\n${usageHint(prefix, path, command)}`);
+    const optionSpecs = command.options;
+    let parsedOptions: Record<string, OptionValue>;
+    if ((!optionSpecs || optionSpecs.length === 0) && input.trim().length === 0) {
+      parsedOptions = EMPTY_OPTIONS;
+    } else {
+      const options = yield* Effect.result(
+        parseOptions(optionSpecs ?? [], input, messageAttachments(message)),
+      );
+      if (Result.isFailure(options)) {
+        return yield* base.error(`${options.failure.message}\n${usageHint(prefix, path, command)}`);
+      }
+      parsedOptions = options.success;
     }
 
-    yield* execute(path, command, { ...base, options: options.success });
+    yield* execute(path, command, { ...base, options: parsedOptions });
   });
 
   /** Shared by every adapter: runs the command and reports failures. */
@@ -150,12 +190,14 @@ export const makeCommandRouter = Effect.fnUntraced(function* () {
   ) =>
     Effect.gen(function* () {
       const { permission } = command;
-      const access = yield* GuildAccess;
-      if (command.adminOnly && !(yield* access.permissionsOf(ctx.userId)).bypass) {
-        return yield* ctx.error("Only the server owner and members with Administrator may do that.");
-      }
-      if (permission && !(yield* access.can(ctx.userId, permission))) {
-        return yield* ctx.error(`You need the \`${permission}\` permission for that.`);
+      if (command.adminOnly || permission) {
+        const permissions = yield* (yield* GuildAccess).permissionsOf(ctx.userId);
+        if (command.adminOnly && !permissions.bypass) {
+          return yield* ctx.error("Only the server owner and members with Administrator may do that.");
+        }
+        if (permission && !permissions.has(permission)) {
+          return yield* ctx.error(`You need the \`${permission}\` permission for that.`);
+        }
       }
       yield* command.run(ctx);
     }).pipe(
@@ -173,10 +215,27 @@ export const makeCommandRouter = Effect.fnUntraced(function* () {
     );
 
   const router: CommandRouter["Service"] = {
-    entries: (guildId) => Ref.get(current).pipe(Effect.map((all) => all.get(guildId) ?? new Map())),
+    entries: (guildId) => Effect.sync(() => guildCommands.get(guildId) ?? EMPTY_COMMANDS),
     setCommands,
     removeGuild,
-    handleMessage: (message) => handleMessage(message).pipe(Effect.provideContext(context)),
+    handleMessage: (message) => {
+      if (message.author.bot || !message.guildId) return Effect.void;
+      const commands = guildCommands.get(message.guildId);
+      if (!commands) return Effect.void;
+      const cached = settingsStore.peek(message.guildId);
+      let matched: MatchedCommand | undefined;
+      if (cached) {
+        if (!message.content.startsWith(cached.prefix) || !takesCommands(message, cached.commandChannels)) {
+          return Effect.void;
+        }
+        const first = nextWord(message.content.slice(cached.prefix.length));
+        if (!first) return Effect.void;
+        const entry = commands.get(first.word.toLowerCase());
+        if (!entry) return Effect.void;
+        matched = { settings: cached, entry, rest: first.rest };
+      }
+      return handleMessage(message, commands, matched).pipe(Effect.provideContext(context));
+    },
   };
   return router;
 });
@@ -292,10 +351,13 @@ const sendPaginated = Effect.fnUntraced(function* (
   }
 });
 
-function messageAttachments(message: Message): Attachment[] {
-  return [...message.attachments.values()].flatMap((a) =>
-    a.url
-      ? [{ url: a.url, filename: a.filename, contentType: a.contentType, size: a.size, linked: false }]
-      : [],
-  );
+function messageAttachments(message: Message): readonly Attachment[] {
+  if (message.attachments.size === 0) return EMPTY_ATTACHMENTS;
+  const out: Attachment[] = [];
+  for (const a of message.attachments.values()) {
+    if (a.url) {
+      out.push({ url: a.url, filename: a.filename, contentType: a.contentType, size: a.size, linked: false });
+    }
+  }
+  return out;
 }

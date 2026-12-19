@@ -101,8 +101,51 @@ export function ruleSets(config: PermissionsConfig, member: MemberFacts): RuleSe
   return sets;
 }
 
+/** Where each permission sits in {@link PERMISSIONS}, to index per-permission tables. */
+const PERMISSION_INDEX = new Map<string, number>(PERMISSIONS.map((p, i) => [p, i]));
+
+/**
+ * What a rule array says about each permission, worked out once per array: the
+ * most specific rule naming it (2 exact, 1 group, 0 `*`, -1 none) and, between
+ * rules just as specific, the last one's index. Rules are never changed in
+ * place, so the array itself is the key.
+ */
+interface CompiledRules {
+  readonly length: number;
+  readonly level: Int8Array;
+  readonly at: Int32Array;
+}
+
+const compiled = new WeakMap<readonly string[], CompiledRules>();
+
+function compile(rules: readonly string[]): CompiledRules {
+  const cached = compiled.get(rules);
+  if (cached !== undefined && cached.length === rules.length) return cached;
+  const level = new Int8Array(PERMISSIONS.length).fill(-1);
+  const at = new Int32Array(PERMISSIONS.length).fill(-1);
+  for (let r = 0; r < rules.length; r++) {
+    const target = rules[r]!.slice(1);
+    for (let i = 0; i < PERMISSIONS.length; i++) {
+      const l = specificity(target, PERMISSIONS[i]!);
+      if (l < 0 || l < level[i]!) continue;
+      level[i] = l;
+      at[i] = r;
+    }
+  }
+  const result = { length: rules.length, level, at };
+  compiled.set(rules, result);
+  return result;
+}
+
+const BYPASSED: Decision = Object.freeze({ allowed: true });
+const NO_RULE: Decision = Object.freeze({ allowed: false });
+
 /** What one member may do. */
 export class MemberPermissions {
+  /** Decisions so far, by the permission's index in {@link PERMISSIONS}. */
+  private readonly decided: (Decision | undefined)[] = [];
+  private tables: readonly CompiledRules[] | undefined;
+
   /** `sets` from {@link ruleSets}, weakest first. */
   constructor(
     readonly bypass: Bypass | null,
@@ -115,9 +158,38 @@ export class MemberPermissions {
    * set wins, so a higher role beats a lower one. Without a rule it's denied.
    */
   decide(permission: Permission): Decision {
-    if (this.bypass) return { allowed: true };
+    if (this.bypass) return BYPASSED;
+    const index = PERMISSION_INDEX.get(permission);
+    if (index === undefined) return this.decideUnknown(permission);
+    const known = this.decided[index];
+    if (known !== undefined) return known;
 
-    let decision: Decision = { allowed: false };
+    const tables = (this.tables ??= this.sets.map((set) => compile(set.rules)));
+    let best = -1;
+    let winner = -1;
+    for (let s = 0; s < tables.length; s++) {
+      const level = tables[s]!.level[index]!;
+      if (level < 0 || level < best) continue;
+      best = level;
+      winner = s;
+    }
+    let decision = NO_RULE;
+    if (winner >= 0) {
+      const { source, rules } = this.sets[winner]!;
+      const rule = rules[tables[winner]!.at[index]!]!;
+      decision = Object.freeze({ allowed: rule.charCodeAt(0) === 43 /* + */, rule, source });
+    }
+    this.decided[index] = decision;
+    return decision;
+  }
+
+  has(permission: Permission): boolean {
+    return this.decide(permission).allowed;
+  }
+
+  /** Scans the rules for a permission that isn't in {@link PERMISSIONS}, which only a cast can pass. */
+  private decideUnknown(permission: Permission): Decision {
+    let decision: Decision = NO_RULE;
     let best = -1;
     for (const { source, rules } of this.sets) {
       for (const rule of rules) {
@@ -129,18 +201,26 @@ export class MemberPermissions {
     }
     return decision;
   }
-
-  has(permission: Permission): boolean {
-    return this.decide(permission).allowed;
-  }
 }
 
 /** 2 when the target is the permission, 1 for its group, 0 for `*`, -1 when it doesn't match. */
 function specificity(target: string, permission: Permission): number {
   if (target === permission) return 2;
-  if (target === `${groupOf(permission)}.*`) return 1;
   if (target === "*") return 0;
-  return -1;
+  // `${groupOf(permission)}.*` compared in place, so checks build no strings.
+  const dot = permission.indexOf(".");
+  const group = dot >= 0 ? dot : Math.max(0, permission.length - 1);
+  if (
+    target.length !== group + 2 ||
+    target.charCodeAt(group) !== 46 /* . */ ||
+    target.charCodeAt(group + 1) !== 42 /* * */
+  ) {
+    return -1;
+  }
+  for (let i = 0; i < group; i++) {
+    if (target.charCodeAt(i) !== permission.charCodeAt(i)) return -1;
+  }
+  return 1;
 }
 
 /** Answers what members of the bot's guild may do. */

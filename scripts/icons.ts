@@ -10,7 +10,6 @@ const ICONS = [
   "book-open-text",
   "caret-down",
   "caret-right",
-  "caret-up",
   "caret-up-down",
   "check",
   "check-circle",
@@ -100,7 +99,7 @@ function icon(bold: string, fill?: string): Icon {
 for (const name of ICONS) {
   const bold = JSON.stringify(await paths(name, "bold"));
   const fill = FILLED.has(name) ? `, ${JSON.stringify(await paths(name, "fill"))}` : "";
-  out += `\nexport const ${pascal(name)}Icon = icon(${bold}${fill});`;
+  out += `\nexport const ${pascal(name)}Icon = /* @__PURE__ */ icon(${bold}${fill});`;
 }
 
 await Bun.write(`${root}/src/web/app/components/icons.tsx`, `${out}\n`);

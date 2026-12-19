@@ -10,14 +10,6 @@ import { cn } from "cn";
 // A short hint on hover and keyboard focus. The content is in the page from
 // the start, hidden, so it names its trigger before focus reaches it.
 
-/**
- * Kept for the old API: ui-sdk needs no provider, and the delay is a prop of
- * `Tooltip` itself. Its children render as they are.
- */
-function TooltipProvider(props: { children?: JSX.Element }) {
-  return <>{props.children}</>;
-}
-
 const DEFAULT_DELAY = 200;
 
 type TooltipProps = Omit<ComponentProps<typeof TooltipPrimitive>, "delay"> & {
@@ -27,11 +19,7 @@ type TooltipProps = Omit<ComponentProps<typeof TooltipPrimitive>, "delay"> & {
 
 function Tooltip(props: TooltipProps) {
   const rest = omit(props, "delay");
-  return (
-    <TooltipProvider>
-      <TooltipPrimitive delay={props.delay ?? DEFAULT_DELAY} {...rest} />
-    </TooltipProvider>
-  );
+  return <TooltipPrimitive delay={props.delay ?? DEFAULT_DELAY} {...rest} />;
 }
 
 type TooltipTriggerProps = Omit<ComponentProps<typeof TooltipTriggerPrimitive>, "class" | "children"> & {
@@ -65,4 +53,4 @@ function TooltipContent(props: TooltipContentProps) {
   );
 }
 
-export { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger };
+export { Tooltip, TooltipContent, TooltipTrigger };

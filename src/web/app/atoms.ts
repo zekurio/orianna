@@ -7,7 +7,13 @@ import { type Accessor, createMemo, createSignal, onCleanup } from "solid-js";
 // Each takes an atom, or a function returning one when it depends on props
 // or signals, like `useAtomValue(() => Api.query("commands", { guildId: props.guildId }))`.
 
-/** Every atom the app reads lives here. */
+/**
+ * Every atom the app reads lives here. Idle caching is set per query in
+ * `api.ts` rather than via `defaultIdleTTL`: `Atom.withReactivity` wraps a
+ * query with `idleTTL: 0`, so a registry default would drop the reactivity
+ * listener while keeping the inner query cached (and would also keep
+ * `timeToLive: 0` live queries cached).
+ */
 export const registry = AtomRegistry.make();
 
 type AtomOf<A> = Atom.Atom<A> | Accessor<Atom.Atom<A>>;

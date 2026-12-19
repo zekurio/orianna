@@ -1,26 +1,43 @@
 import { Schema } from "effect";
 import { AsyncResult } from "effect/reactivity";
-import { type Accessor, createContext, createEffect, createMemo, lazy, Loading, Match, onSettled, Show, Switch, useContext } from "solid-js";
+import {
+  type Accessor,
+  createContext,
+  createEffect,
+  createMemo,
+  lazy,
+  Loading,
+  Match,
+  onSettled,
+  Repeat,
+  Show,
+  Switch,
+  useContext,
+} from "solid-js";
 import { type Session, SignInError } from "../rpc.ts";
 import { Api } from "./api.ts";
 import { useAtomValue } from "./atoms.ts";
 import { Header, TabBar } from "./Header.tsx";
-import { CommandsPage } from "./Commands.tsx";
 import { parseAdminPath } from "./admin/paths.ts";
 import { GuildContext, guildPath, homeGuild, lastGuild, parseGuildPath, rememberGuild } from "./guild.tsx";
 import { KarmaPage } from "./Karma.tsx";
-import { NoGuildsPage, NotFoundPage, ProfilePage } from "./pages.tsx";
 import { navigate, usePath } from "./router.tsx";
 import { SignIn } from "./SignIn.tsx";
-import { SoundsPage } from "./sounds/SoundsPage.tsx";
 import { cn } from "cn";
 import { ArrowClockwiseIcon } from "@/components/icons";
-import { Placeholder, SettingsGroupSkeleton } from "@/components/loading";
+import { ListCardSkeleton, Placeholder, SettingsGroupSkeleton, TextSkeleton } from "@/components/loading";
 import { container, PageHeader, standalone } from "@/components/page";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 
-// Only admins open the Admin tab, so its code waits until one does.
+// Karma is the landing page; every other page loads when someone opens it.
 const AdminPage = lazy(() => import("./admin/AdminPage.tsx").then(({ AdminPage }) => ({ default: AdminPage })));
+const SoundsPage = lazy(() => import("./sounds/SoundsPage.tsx").then(({ SoundsPage }) => ({ default: SoundsPage })));
+const CommandsPage = lazy(() => import("./Commands.tsx").then(({ CommandsPage }) => ({ default: CommandsPage })));
+const loadPages = () => import("./pages.tsx");
+const ProfilePage = lazy(() => loadPages().then(({ ProfilePage }) => ({ default: ProfilePage })));
+const NoGuildsPage = lazy(() => loadPages().then(({ NoGuildsPage }) => ({ default: NoGuildsPage })));
+const NotFoundPage = lazy(() => loadPages().then(({ NotFoundPage }) => ({ default: NotFoundPage })));
 
 const SIGN_IN_ERRORS: Record<SignInError, string> = {
   denied: "Signing in was cancelled on Fluxer.",
@@ -170,18 +187,37 @@ function Page(props: { path: string }) {
   const adminTab = createMemo(() => parseAdminPath(page()));
 
   return (
-    <Switch fallback={<NotFoundPage path={props.path} />}>
+    <Switch
+      fallback={
+        <Loading fallback={<PageSkeleton />}>
+          <NotFoundPage path={props.path} />
+        </Loading>
+      }
+    >
       <Match when={props.path === "/profile"}>
-        <ProfilePage />
+        <Loading fallback={<ProfileSkeleton />}>
+          <ProfilePage />
+        </Loading>
       </Match>
-      <Match when={props.path === "/" && session().guilds.length === 0}>
-        <NoGuildsPage />
+      <Match when={props.path === "/"}>
+        <Show when={session().guilds.length === 0}>
+          <Loading fallback={<PageSkeleton />}>
+            <NoGuildsPage />
+          </Loading>
+        </Show>
       </Match>
       <Match when={guildId()}>
         {/* Keyed by guild, so a page starts over in another guild. */}
         <Show when={guildId()} keyed>
           {(_guildId) => (
-            <Switch fallback={<NotFoundPage path={props.path} />}>
+            <Switch
+              fallback={
+                <Loading fallback={<PageSkeleton />}>
+                  <NotFoundPage path={props.path} />
+                </Loading>
+              }
+            >
+              <Match when={page() === "/"}>{null}</Match>
               <Match when={adminTab()}>
                 {(tab) => (
                   <Loading fallback={<AdminSkeleton />}>
@@ -193,10 +229,14 @@ function Page(props: { path: string }) {
                 <KarmaPage />
               </Match>
               <Match when={page() === "/sounds"}>
-                <SoundsPage />
+                <Loading fallback={<SoundsSkeleton />}>
+                  <SoundsPage />
+                </Loading>
               </Match>
               <Match when={page() === "/commands"}>
-                <CommandsPage />
+                <Loading fallback={<CommandsSkeleton />}>
+                  <CommandsPage />
+                </Loading>
               </Match>
             </Switch>
           )}
@@ -216,5 +256,76 @@ function AdminSkeleton() {
         <SettingsGroupSkeleton rows={4} />
       </Placeholder>
     </>
+  );
+}
+
+/** The Soundboard page while its code loads. */
+function SoundsSkeleton() {
+  return (
+    <>
+      <PageHeader title="Soundboard" />
+      <Placeholder label="Loading the soundboard" class="flex flex-col gap-5">
+        <Skeleton class="h-9 w-40 rounded-lg" />
+        <ul class="grid grid-cols-2 gap-3 sm:grid-cols-[repeat(auto-fill,minmax(11rem,1fr))]">
+          <Repeat count={8}>
+            {(i) => (
+              <li class="flex flex-col gap-3 rounded-xl border bg-card p-3 sm:px-4">
+                <TextSkeleton class={i % 3 ? "w-20" : "w-28"} />
+                <Skeleton class="h-8 w-full" />
+                <TextSkeleton class="h-3 w-10" />
+              </li>
+            )}
+          </Repeat>
+        </ul>
+      </Placeholder>
+    </>
+  );
+}
+
+/** The Commands page while its code loads. */
+function CommandsSkeleton() {
+  return (
+    <>
+      <PageHeader title="Commands" />
+      <Placeholder label="Loading the commands" class="flex flex-col gap-8">
+        <div class="flex flex-col gap-3">
+          <TextSkeleton class="h-7 w-36" />
+          <ListCardSkeleton title={false} rows={4} />
+        </div>
+        <div class="flex flex-col gap-3">
+          <TextSkeleton class="h-7 w-36" />
+          <ListCardSkeleton title={false} rows={3} />
+        </div>
+      </Placeholder>
+    </>
+  );
+}
+
+/** The Profile page while its code loads. */
+function ProfileSkeleton() {
+  return (
+    <>
+      <PageHeader title="Profile" />
+      <Placeholder label="Loading your profile" class="flex flex-col gap-6">
+        <div class="flex items-center gap-4 px-1">
+          <Skeleton class="size-14 rounded-full" />
+          <div class="flex flex-col gap-2">
+            <TextSkeleton class="h-6 w-36" />
+            <TextSkeleton class="w-48" />
+          </div>
+        </div>
+        <SettingsGroupSkeleton rows={2} />
+      </Placeholder>
+    </>
+  );
+}
+
+/** A rare fallback page while its code loads. */
+function PageSkeleton() {
+  return (
+    <Placeholder label="Loading" class="flex flex-col gap-6">
+      <TextSkeleton class="h-9 w-48" />
+      <Skeleton class="h-28 w-full rounded-xl" />
+    </Placeholder>
   );
 }

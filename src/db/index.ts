@@ -10,8 +10,11 @@ import { AppConfig } from "../config.ts";
 /** Opens (or creates) the database and applies pending migrations. */
 function openDatabase(file: string, migrationsFolder: string) {
   const sqlite = new SQLite(file, { create: true, strict: true });
+  sqlite.run("PRAGMA busy_timeout = 5000");
   sqlite.run("PRAGMA journal_mode = WAL");
+  sqlite.run("PRAGMA synchronous = NORMAL");
   sqlite.run("PRAGMA foreign_keys = ON");
+  sqlite.run("PRAGMA temp_store = MEMORY");
 
   const db = drizzle({ client: sqlite });
   migrate(db, { migrationsFolder });
@@ -42,7 +45,14 @@ export class Database extends Context.Service<Database, DB>()("orianna/Database"
       const migrations = path.join(import.meta.dir, Bun.isStandaloneExecutable ? "drizzle" : "../../drizzle");
       return yield* Effect.acquireRelease(
         Effect.sync(() => openDatabase(database, migrations)),
-        (db) => Effect.sync(() => db.$client.close()),
+        (db) =>
+          Effect.sync(() => {
+            try {
+              db.$client.run("PRAGMA optimize");
+            } finally {
+              db.$client.close();
+            }
+          }),
       );
     }),
   );

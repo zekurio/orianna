@@ -115,22 +115,40 @@ export class SettingsStore extends Context.Service<
      * through these aren't checked against the guild; {@link Settings} does that.
      */
     readonly forGuild: (guildId: string) => Effect.Effect<Settings["Service"], ConfigError>;
+    /** Synchronous read of already-loaded settings, for hot gateway filters. */
+    readonly peek: (guildId: string) => BotSettings | undefined;
+    /** Drops a guild's cached settings once the bot leaves it. */
+    readonly forget: (guildId: string) => Effect.Effect<void>;
   }
 >()("orianna/SettingsStore") {
   static readonly layer = Layer.effect(
     SettingsStore,
     Effect.gen(function* () {
       const db = yield* Database;
-      const loaded = new Map<string, Settings["Service"]>();
+      const loaded = new Map<string, { service: Settings["Service"]; peek: () => BotSettings }>();
       // One guild at a time, so a guild's settings are only loaded once.
       const lock = yield* Semaphore.make(1);
       return {
         forGuild: (guildId) =>
+          Effect.suspend(() => {
+            const known = loaded.get(guildId);
+            if (known) return Effect.succeed(known.service);
+            return lock.withPermits(1)(
+              Effect.suspend(() => {
+                const known = loaded.get(guildId);
+                if (known) return Effect.succeed(known.service);
+                return loadSettings(db, guildId).pipe(
+                  Effect.tap((entry) => Effect.sync(() => loaded.set(guildId, entry))),
+                  Effect.map((entry) => entry.service),
+                );
+              }),
+            );
+          }),
+        peek: (guildId) => loaded.get(guildId)?.peek(),
+        forget: (guildId) =>
           lock.withPermits(1)(
-            Effect.suspend(() => {
-              const known = loaded.get(guildId);
-              if (known) return Effect.succeed(known);
-              return loadSettings(db, guildId).pipe(Effect.tap((s) => Effect.sync(() => loaded.set(guildId, s))));
+            Effect.sync(() => {
+              loaded.delete(guildId);
             }),
           ),
       };
@@ -162,6 +180,7 @@ const loadSettings = Effect.fnUntraced(function* (db: DB, guildId: string) {
     yield* Effect.logInfo(`guild ${guildId}: stored the default bot settings`);
   }
 
+  let latest = current;
   const ref = yield* SubscriptionRef.make(current);
   // One change at a time, so each is compared with the one before it.
   const lock = yield* Semaphore.make(1);
@@ -173,18 +192,19 @@ const loadSettings = Effect.fnUntraced(function* (db: DB, guildId: string) {
   ) =>
     lock.withPermits(1)(
       Effect.gen(function* () {
-        const before = yield* SubscriptionRef.get(ref);
+        const before = latest;
         const next = yield* parseSettings(yield* change(before), guildId);
         const sections = SETTINGS_SECTIONS.filter((key) => !Bun.deepEquals(before[key], next[key]));
         if (sections.length === 0) return sections;
         store(db, guildId, next, { at: yield* now, by: userId, source: "command", before, sections }, alongside);
+        latest = next;
         yield* SubscriptionRef.set(ref, next);
         return sections;
       }),
     );
 
   const service: Settings["Service"] = {
-    get: SubscriptionRef.get(ref),
+    get: Effect.sync(() => latest),
     changes: SubscriptionRef.changes(ref),
     replace: (raw, userId) => update(() => Effect.succeed(raw), userId),
     update,
@@ -199,7 +219,7 @@ const loadSettings = Effect.fnUntraced(function* (db: DB, guildId: string) {
           .all(),
       ),
   };
-  return service;
+  return { service, peek: () => latest };
 });
 
 interface Change {

@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, createUniqueId, For, onSettled, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, onSettled, Show } from "solid-js";
 import { cn } from "cn";
 import {
   ArrowCounterClockwiseIcon,
@@ -53,19 +53,23 @@ export async function decodeClip(
   fallback?: () => Promise<Uint8Array | null>,
 ): Promise<DecodedClip | null> {
   const decode = async (data: ArrayBuffer) => {
-    const buffer = await new OfflineAudioContext(1, 1, 48_000).decodeAudioData(data.slice(0));
+    const buffer = await new OfflineAudioContext(1, 1, 48_000).decodeAudioData(data);
     return { buffer, durationMs: buffer.duration * 1000, peak: peakOf(buffer) };
   };
   try {
-    return await decode(bytes);
+    // decodeAudioData detaches its input; copy once so the caller's bytes stay
+    // usable for upload or the server transcode fallback.
+    return await decode(bytes.slice(0));
   } catch {
     if (!fallback) return null;
     const transcoded = await fallback();
     if (!transcoded) return null;
     try {
-      const copy = new Uint8Array(transcoded.byteLength);
-      copy.set(transcoded);
-      return await decode(copy.buffer);
+      const owned =
+        transcoded.byteOffset === 0 && transcoded.byteLength === transcoded.buffer.byteLength
+          ? (transcoded.buffer as ArrayBuffer)
+          : transcoded.slice().buffer;
+      return await decode(owned);
     } catch {
       return null;
     }
@@ -559,6 +563,90 @@ function SecondsInput(props: {
   );
 }
 
+let cachedPrimaryColor = "";
+let cachedMutedColor = "";
+
+function resolveBarColors(canvas: HTMLCanvasElement) {
+  if (!cachedPrimaryColor || !cachedMutedColor) {
+    const style = getComputedStyle(canvas);
+    cachedPrimaryColor = style.getPropertyValue("--primary").trim() || "currentColor";
+    cachedMutedColor = style.getPropertyValue("--muted-foreground").trim() || "currentColor";
+  }
+  return { primary: cachedPrimaryColor, muted: cachedMutedColor };
+}
+
+/** Draws all 96 waveform bars onto one canvas in two strokes, avoiding per-bar layout reflows. */
+function drawWaveformBars(
+  canvas: HTMLCanvasElement | undefined,
+  bars: readonly number[],
+  viewStartMs: number,
+  viewEndMs: number,
+  edit: ClipEdit,
+  width: number,
+  height: number,
+) {
+  if (!canvas || width <= 0 || height <= 0 || bars.length === 0) return;
+  const dpr = window.devicePixelRatio || 1;
+  const targetW = Math.round(width * dpr);
+  const targetH = Math.round(height * dpr);
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+
+  const gap = 2;
+  const n = bars.length;
+  const barW = Math.max(1, (width - (n - 1) * gap) / n);
+  const step = barW + gap;
+  const midY = height / 2;
+  const span = Math.max(1, viewEndMs - viewStartMs);
+  const { startMs, endMs, volume, fadeInMs, fadeOutMs } = edit;
+  const { primary, muted } = resolveBarColors(canvas);
+
+  ctx.lineWidth = barW;
+  ctx.lineCap = "round";
+
+  for (let pass = 0; pass < 2; pass++) {
+    const wantInside = pass === 1;
+    ctx.beginPath();
+    let any = false;
+    for (let i = 0; i < n; i++) {
+      const at = viewStartMs + ((i + 0.5) / n) * span;
+      const inside = at >= startMs && at <= endMs;
+      if (inside !== wantInside) continue;
+      const raw = bars[i]!;
+      let scaled = raw;
+      if (inside) {
+        let envelope = 1;
+        if (fadeInMs > 0 && at - startMs < fadeInMs) {
+          envelope *= clamp((at - startMs) / fadeInMs, 0, 1);
+        }
+        if (fadeOutMs > 0 && endMs - at < fadeOutMs) {
+          envelope *= clamp((endMs - at) / fadeOutMs, 0, 1);
+        }
+        scaled = Math.min(100, raw * volume * envelope);
+      }
+      const barH = Math.max(3, (Math.max(scaled, 6) / 100) * height);
+      const half = Math.max(0.05, (barH - barW) / 2);
+      const x = i * step + barW / 2;
+      ctx.moveTo(x, midY - half);
+      ctx.lineTo(x, midY + half);
+      any = true;
+    }
+    if (any) {
+      ctx.globalAlpha = wantInside ? 1 : 0.35;
+      ctx.strokeStyle = wantInside ? primary : muted;
+      ctx.stroke();
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
 /**
  * Interactive waveform canvas with draggable start/end handles, draggable
  * selection window, fade-in/out ramp overlay, playhead line, and wheel zoom.
@@ -576,7 +664,47 @@ function WaveformTrack(props: {
   onPan: (viewStartMs: number) => void;
 }) {
   let track: HTMLDivElement | undefined;
-  let drag: { part: Part; x: number; start: number; end: number } | null = null;
+  let canvas: HTMLCanvasElement | undefined;
+  let drag: { part: Part; x: number; start: number; end: number; innerWidth: number } | null = null;
+  let wheelFrame = 0;
+  let pendingZoom = 1;
+  let pendingZoomClientX = 0;
+  let pendingPanDelta = 0;
+  const [canvasSize, setCanvasSize] = createSignal({ width: 0, height: 0 });
+
+  onSettled(() => {
+    let observer: ResizeObserver | undefined;
+    if (canvas) {
+      const measure = () => {
+        if (!canvas) return;
+        const width = canvas.clientWidth;
+        const height = canvas.clientHeight;
+        setCanvasSize((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
+      };
+      measure();
+      if (typeof ResizeObserver !== "undefined") {
+        observer = new ResizeObserver(measure);
+        observer.observe(canvas);
+      }
+    }
+    return () => {
+      observer?.disconnect();
+      cancelAnimationFrame(wheelFrame);
+    };
+  });
+
+  createEffect(
+    () => ({
+      bars: props.bars,
+      viewStartMs: props.viewStartMs,
+      viewEndMs: props.viewEndMs,
+      edit: props.edit,
+      size: canvasSize(),
+    }),
+    ({ bars, viewStartMs, viewEndMs, edit, size }) => {
+      drawWaveformBars(canvas, bars, viewStartMs, viewEndMs, edit, size.width, size.height);
+    },
+  );
 
   const span = () => Math.max(1, props.viewEndMs - props.viewStartMs);
   const pct = (ms: number) => `${((ms - props.viewStartMs) / span()) * 100}%`;
@@ -596,40 +724,58 @@ function WaveformTrack(props: {
     return [start, start + length];
   };
 
-  const msPerPixel = () => {
-    const width = (track?.getBoundingClientRect().width || 1) - 24;
-    return span() / Math.max(1, width);
-  };
-
-  const msAtClientX = (clientX: number) => {
-    const rect = track?.getBoundingClientRect();
-    if (!rect) return props.viewStartMs;
-    const inner = clamp(clientX - (rect.left + 12), 0, Math.max(1, rect.width - 24));
-    return props.viewStartMs + (inner / Math.max(1, rect.width - 24)) * span();
+  const msAtClientX = (clientX: number, rect?: DOMRect) => {
+    const bounds = rect ?? track?.getBoundingClientRect();
+    if (!bounds) return props.viewStartMs;
+    const innerWidth = Math.max(1, bounds.width - 24);
+    const inner = clamp(clientX - (bounds.left + 12), 0, innerWidth);
+    return props.viewStartMs + (inner / innerWidth) * span();
   };
 
   const onPointerDown = (event: PointerEvent & { currentTarget: HTMLDivElement }) => {
     if (event.button !== 0) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    const innerWidth = Math.max(1, rect.width - 24);
     const part = (event.target as HTMLElement).closest<HTMLElement>("[data-part]")?.dataset.part as Part | undefined;
     let start = props.edit.startMs;
     let end = props.edit.endMs;
     if (!part) {
-      const at = msAtClientX(event.clientX);
+      const at = msAtClientX(event.clientX, rect);
       [start, end] = moved("move", start, end, at - (start + end) / 2);
       props.onChangeRange(start, end);
     }
-    drag = { part: part ?? "move", x: event.clientX, start, end };
+    drag = { part: part ?? "move", x: event.clientX, start, end, innerWidth };
     event.currentTarget.setPointerCapture(event.pointerId);
   };
 
   const onPointerMove = (event: PointerEvent) => {
     if (!drag) return;
-    const [start, end] = moved(drag.part, drag.start, drag.end, (event.clientX - drag.x) * msPerPixel());
+    const msPerPixel = span() / drag.innerWidth;
+    const [start, end] = moved(drag.part, drag.start, drag.end, (event.clientX - drag.x) * msPerPixel);
     props.onChangeRange(start, end);
   };
 
   const onPointerUp = () => {
     drag = null;
+  };
+
+  const flushWheel = () => {
+    wheelFrame = 0;
+    if (pendingZoom !== 1) {
+      const factor = pendingZoom;
+      const clientX = pendingZoomClientX;
+      pendingZoom = 1;
+      props.onZoom(factor, msAtClientX(clientX));
+    }
+    if (pendingPanDelta !== 0) {
+      const delta = pendingPanDelta;
+      pendingPanDelta = 0;
+      props.onPan(props.viewStartMs + (delta / 300) * span());
+    }
+  };
+
+  const scheduleWheel = () => {
+    if (!wheelFrame) wheelFrame = requestAnimationFrame(flushWheel);
   };
 
   const onWheel = (event: WheelEvent) => {
@@ -638,15 +784,18 @@ function WaveformTrack(props: {
       if (event.shiftKey) {
         if (span() >= props.durationMs) return;
         event.preventDefault();
-        props.onPan(props.viewStartMs + (event.deltaY / 300) * span());
+        pendingPanDelta += event.deltaY;
+        scheduleWheel();
         return;
       }
       event.preventDefault();
-      const factor = event.deltaY < 0 ? 1.25 : 0.8;
-      props.onZoom(factor, msAtClientX(event.clientX));
+      pendingZoom *= event.deltaY < 0 ? 1.25 : 0.8;
+      pendingZoomClientX = event.clientX;
+      scheduleWheel();
     } else if (Math.abs(event.deltaX) > 0 && span() < props.durationMs) {
       event.preventDefault();
-      props.onPan(props.viewStartMs + (event.deltaX / 300) * span());
+      pendingPanDelta += event.deltaX;
+      scheduleWheel();
     }
   };
 
@@ -665,19 +814,6 @@ function WaveformTrack(props: {
     event.preventDefault();
     const [start, end] = moved(part, props.edit.startMs, props.edit.endMs, by);
     props.onChangeRange(start, end);
-  };
-
-  // Visual height scale for bars inside the selected clip (includes volume & fades).
-  const gainAt = (atMs: number): number => {
-    const { startMs, endMs, volume, fadeInMs, fadeOutMs } = props.edit;
-    let envelope = 1;
-    if (fadeInMs > 0 && atMs - startMs < fadeInMs) {
-      envelope *= clamp((atMs - startMs) / fadeInMs, 0, 1);
-    }
-    if (fadeOutMs > 0 && endMs - atMs < fadeOutMs) {
-      envelope *= clamp((endMs - atMs) / fadeOutMs, 0, 1);
-    }
-    return volume * envelope;
   };
 
   const Handle = (handle: { part: "start" | "end" }) => {
@@ -717,24 +853,8 @@ function WaveformTrack(props: {
         onWheel={onWheel}
         class="relative h-28 cursor-pointer touch-none overflow-hidden rounded-lg border bg-background select-none"
       >
-        <div aria-hidden="true" class="absolute inset-x-3 inset-y-4 flex items-center gap-[2px]">
-          <For each={props.bars} keyed={false}>
-            {(bar, i) => {
-              const at = () => props.viewStartMs + ((i + 0.5) / props.bars.length) * span();
-              const inside = () => at() >= props.edit.startMs && at() <= props.edit.endMs;
-              const height = () => {
-                const raw = bar();
-                const scaled = inside() ? Math.min(100, raw * gainAt(at())) : raw;
-                return `${Math.max(scaled, 6)}%`;
-              };
-              return (
-                <span
-                  class={["min-h-[3px] flex-1 rounded-full", inside() ? "bg-primary" : "bg-muted-foreground/35"]}
-                  style={{ height: height() }}
-                />
-              );
-            }}
-          </For>
+        <div aria-hidden="true" class="pointer-events-none absolute inset-x-3 inset-y-4">
+          <canvas ref={canvas} class="block size-full" />
         </div>
 
         {/* Selection window and fade ramps clip cleanly at the viewport edges when zoomed in. */}
@@ -819,28 +939,27 @@ function OverviewBar(props: {
   endMs: number;
   onPan: (viewStartMs: number) => void;
 }) {
-  let bar: HTMLDivElement | undefined;
-  let dragging: { x: number; from: number } | null = null;
+  let dragging: { x: number; from: number; width: number } | null = null;
   const viewSpan = () => props.viewEndMs - props.viewStartMs;
   const pct = (ms: number) => `${(ms / Math.max(1, props.durationMs)) * 100}%`;
 
   const onPointerDown = (event: PointerEvent & { currentTarget: HTMLDivElement }) => {
     if (event.button !== 0) return;
     const rect = event.currentTarget.getBoundingClientRect();
-    const clickedMs = clamp((event.clientX - rect.left) / Math.max(1, rect.width), 0, 1) * props.durationMs;
+    const width = Math.max(1, rect.width);
+    const clickedMs = clamp((event.clientX - rect.left) / width, 0, 1) * props.durationMs;
     const insideThumb = clickedMs >= props.viewStartMs && clickedMs <= props.viewEndMs;
     const from = insideThumb
       ? props.viewStartMs
       : clamp(clickedMs - viewSpan() / 2, 0, Math.max(0, props.durationMs - viewSpan()));
     if (!insideThumb) props.onPan(from);
-    dragging = { x: event.clientX, from };
+    dragging = { x: event.clientX, from, width };
     event.currentTarget.setPointerCapture(event.pointerId);
   };
 
   const onPointerMove = (event: PointerEvent) => {
-    if (!dragging || !bar) return;
-    const width = Math.max(1, bar.getBoundingClientRect().width);
-    const deltaMs = ((event.clientX - dragging.x) / width) * props.durationMs;
+    if (!dragging) return;
+    const deltaMs = ((event.clientX - dragging.x) / dragging.width) * props.durationMs;
     props.onPan(dragging.from + deltaMs);
   };
 
@@ -850,7 +969,6 @@ function OverviewBar(props: {
 
   return (
     <div
-      ref={bar}
       role="scrollbar"
       aria-label="Waveform zoom position"
       aria-orientation="horizontal"

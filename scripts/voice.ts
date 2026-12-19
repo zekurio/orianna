@@ -8,6 +8,10 @@ import type { BunPlugin } from "bun";
 // start with "OpusDecoderWebWorker is not defined". This entry re-exports
 // them without the naming, which only sets each class's `name`.
 //
+// mp4box is imported at top level by @fluxerjs/voice for MP4 video playback
+// only; the soundboard only plays audio, so stubbing it keeps mp4box out of
+// the bundle.
+//
 // LiveKit's native library is a `.node` file Bun carries inside the
 // executable. The packages below are only loaded for what the soundboard
 // doesn't do, like video or other Opus encoders, and most aren't installed,
@@ -25,7 +29,7 @@ export const VOICE_EXTERNALS = [
 ];
 
 const voice: BunPlugin = {
-  name: "opus-decoder-entry",
+  name: "voice",
   setup(build) {
     build.onLoad({ filter: /[\\/]opus-decoder[\\/]index\.js$/ }, () => ({
       loader: "js",
@@ -33,6 +37,11 @@ const voice: BunPlugin = {
         'export { default as OpusDecoder } from "./src/OpusDecoder.js";',
         'export { default as OpusDecoderWebWorker } from "./src/OpusDecoderWebWorker.js";',
       ].join("\n"),
+    }));
+    build.onResolve({ filter: /^mp4box$/ }, () => ({ path: "mp4box", namespace: "voice-stub" }));
+    build.onLoad({ filter: /.*/, namespace: "voice-stub" }, () => ({
+      loader: "js",
+      contents: 'export function createFile() { throw new Error("video playback is not bundled"); }',
     }));
   },
 };

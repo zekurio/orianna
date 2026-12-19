@@ -1,7 +1,7 @@
-import { and, eq, notInArray } from "drizzle-orm";
+import { and, eq, notInArray, sql } from "drizzle-orm";
 import { Context, Effect, Semaphore } from "effect";
 import type { RoleMenuConfig, RoleMenusConfig } from "../config.ts";
-import { Database } from "../db/index.ts";
+import { Database, type DB } from "../db/index.ts";
 import { roleMenuReactions, roleMenus } from "../db/schema.ts";
 import {
   apiName,
@@ -225,11 +225,12 @@ export const makeRoleMenus = Effect.fnUntraced(function* (config: RoleMenusConfi
   /** Adds the bot's reaction for each option and clears emoji that aren't options. */
   const syncReactions = Effect.fnUntraced(function* (menu: LiveMenu, reactions: MenuReaction[]) {
     const { channelId, messageId } = menu;
+    const optionKeys = new Set(menu.options.map((o) => o.emoji.key));
     const mine = new Set<string>();
     for (const reaction of reactions) {
       const key = reactionKey(reaction.emoji);
       if (!key) continue;
-      if (menu.paused.has(key) || menu.options.some((o) => o.emoji.key === key)) {
+      if (menu.paused.has(key) || optionKeys.has(key)) {
         if (reaction.me) mine.add(key);
         continue;
       }
@@ -251,21 +252,39 @@ export const makeRoleMenus = Effect.fnUntraced(function* (config: RoleMenusConfi
   /** Applies reactions added or removed while the bot was offline. */
   const catchUp = Effect.fnUntraced(function* (menu: LiveMenu) {
     const { channelId, messageId } = menu;
+    const optionUsers = yield* Effect.forEach(
+      menu.options,
+      (option) =>
+        guild.reactionUsers(channelId, messageId, option.emoji.api).pipe(
+          Effect.map((users) => [option, users] as const),
+        ),
+      { concurrency: 4 },
+    );
+
     const reacted = new Map<string, MenuOption[]>();
-    for (const option of menu.options) {
-      for (const userId of yield* guild.reactionUsers(channelId, messageId, option.emoji.api)) {
-        reacted.set(userId, [...(reacted.get(userId) ?? []), option]);
+    const reactedPairs = new Set<string>();
+    for (const [option, users] of optionUsers) {
+      for (const userId of users) {
+        let list = reacted.get(userId);
+        if (!list) {
+          list = [];
+          reacted.set(userId, list);
+        }
+        list.push(option);
+        reactedPairs.add(`${userId}\0${option.roleId}`);
       }
     }
 
     const all = records(menu.name);
-    const recorded = (userId: string, roleId: string) =>
-      all.some((r) => r.userId === userId && r.roleId === roleId);
+    const optionRoleIds = new Set(menu.options.map((o) => o.roleId));
+    const recordedPairs = new Set<string>();
+    for (const r of all) recordedPairs.add(`${r.userId}\0${r.roleId}`);
+    const recorded = (userId: string, roleId: string) => recordedPairs.has(`${userId}\0${roleId}`);
 
     for (const record of all) {
       // Paused options weren't read, so their reactions look removed.
-      if (!menu.options.some((o) => o.roleId === record.roleId)) continue;
-      if (reacted.get(record.userId)?.some((o) => o.roleId === record.roleId)) continue;
+      if (!optionRoleIds.has(record.roleId)) continue;
+      if (reactedPairs.has(`${record.userId}\0${record.roleId}`)) continue;
       yield* revoke(menu, record.userId, record.roleId);
     }
 
@@ -338,18 +357,8 @@ export const makeRoleMenus = Effect.fnUntraced(function* (config: RoleMenusConfi
    */
   function revoke(menu: Menu, userId: string, roleId: string): Effect.Effect<void> {
     return Effect.suspend(() => {
-      const removed = db
-        .delete(roleMenuReactions)
-        .where(
-          and(
-            eq(roleMenuReactions.guildId, guildId), eq(roleMenuReactions.menu, menu.name),
-            eq(roleMenuReactions.roleId, roleId),
-            eq(roleMenuReactions.userId, userId),
-          ),
-        )
-        .returning()
-        .all();
-      if (removed.length === 0) return Effect.void;
+      const removed = revokeStmtFor(db).get({ guildId, menu: menu.name, roleId, userId });
+      if (!removed) return Effect.void;
       return guild
         .removeRole(userId, roleId, reason(menu))
         .pipe(Effect.catch(warn(menu, `could not take role ${roleId} from ${userId}`)));
@@ -378,8 +387,11 @@ export const makeRoleMenus = Effect.fnUntraced(function* (config: RoleMenusConfi
      */
     sync: enqueue("sync", syncAll),
 
-    reactionAdded: (messageId: string, userId: string, emoji: ReactionEmoji) =>
-      enqueue(
+    tracksMessage: (messageId: string) => live.has(messageId),
+
+    reactionAdded: (messageId: string, userId: string, emoji: ReactionEmoji) => {
+      if (!live.has(messageId)) return Effect.void;
+      return enqueue(
         "reaction",
         Effect.gen(function* () {
           const menu = live.get(messageId);
@@ -395,24 +407,28 @@ export const makeRoleMenus = Effect.fnUntraced(function* (config: RoleMenusConfi
             .removeReaction(menu.channelId, messageId, name, userId)
             .pipe(Effect.catch(warn(menu, `could not remove ${name}`)));
         }),
-      ),
+      );
+    },
 
-    reactionRemoved: (messageId: string, userId: string, emoji: ReactionEmoji) =>
-      enqueue(
+    reactionRemoved: (messageId: string, userId: string, emoji: ReactionEmoji) => {
+      if (!live.has(messageId)) return Effect.void;
+      return enqueue(
         "reaction",
         Effect.suspend(() => {
           const menu = live.get(messageId);
           const option = menu && findOption(menu, emoji);
           return menu && option ? revoke(menu, userId, option.roleId) : Effect.void;
         }),
-      ),
+      );
+    },
 
     /**
      * A moderator removed all reactions, or all of one emoji. Members keep their
      * roles, and the bot puts its own reactions back.
      */
-    reactionsCleared: (messageId: string, emoji?: ReactionEmoji) =>
-      enqueue(
+    reactionsCleared: (messageId: string, emoji?: ReactionEmoji) => {
+      if (!live.has(messageId)) return Effect.void;
+      return enqueue(
         "reaction clear",
         Effect.gen(function* () {
           const menu = live.get(messageId);
@@ -428,7 +444,8 @@ export const makeRoleMenus = Effect.fnUntraced(function* (config: RoleMenusConfi
               .pipe(Effect.catch(warn(menu, `could not react with ${option.emoji.api}`)));
           }
         }),
-      ),
+      );
+    },
 
     /** Someone deleted a menu message. Members keep their roles. */
     messageDeleted: (messageId: string) =>
@@ -491,4 +508,30 @@ function reason(menu: Menu): string {
 
 function warn(menu: { name: string }, what: string) {
   return (err: FluxerError) => Effect.logWarning(`role menu ${menu.name}: ${what}: ${err.reason}`);
+}
+
+function makeRevokeStmt(db: DB) {
+  return db
+    .delete(roleMenuReactions)
+    .where(
+      and(
+        eq(roleMenuReactions.guildId, sql.placeholder("guildId")),
+        eq(roleMenuReactions.menu, sql.placeholder("menu")),
+        eq(roleMenuReactions.roleId, sql.placeholder("roleId")),
+        eq(roleMenuReactions.userId, sql.placeholder("userId")),
+      ),
+    )
+    .returning({ userId: roleMenuReactions.userId })
+    .prepare();
+}
+
+const revokeStmts = new WeakMap<DB, ReturnType<typeof makeRevokeStmt>>();
+
+function revokeStmtFor(db: DB) {
+  let stmt = revokeStmts.get(db);
+  if (!stmt) {
+    stmt = makeRevokeStmt(db);
+    revokeStmts.set(db, stmt);
+  }
+  return stmt;
 }

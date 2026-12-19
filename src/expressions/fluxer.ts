@@ -1,8 +1,8 @@
-import { GuildChannel, type GuildMember, Routes } from "@fluxerjs/core";
+import { GuildChannel, Routes } from "@fluxerjs/core";
 import { Effect, Layer } from "effect";
 import { Fluxer, type FluxerError, orNotFound, request } from "../fluxer.ts";
 import { CurrentGuild } from "../guild.ts";
-import { canView } from "../permissions/fluxer.ts";
+import { channelViewer } from "../permissions/fluxer.ts";
 import { ExpressionGuild, ExpressionRejected } from "./proposals.ts";
 
 /** Expressions through fluxer.js. */
@@ -40,21 +40,29 @@ export const FluxerExpressionGuild = Layer.effect(
 
       voters: (channelId) =>
         Effect.gen(function* () {
-          const g = yield* guild;
-          const channel = yield* request("fetching the polls channel", () => client.channels.resolve(channelId));
+          const [g, channel] = yield* Effect.all(
+            [
+              guild,
+              request("fetching the polls channel", () => client.channels.resolve(channelId)),
+            ],
+            { concurrency: "unbounded" },
+          );
           if (!(channel instanceof GuildChannel)) {
             return yield* Effect.die(new Error(`channel ${channelId} is not a guild channel`));
           }
 
-          const members: GuildMember[] = [];
+          const viewable = channelViewer(channel);
+          const ids: string[] = [];
           let after: string | undefined;
           for (;;) {
             const page = yield* request("listing members", () => g.members.fetch({ limit: 1000, after }));
-            members.push(...page);
+            for (const m of page) {
+              if (!m.user.bot && viewable(m)) ids.push(m.id);
+            }
             if (page.length < 1000) break;
             after = page.at(-1)!.id;
           }
-          return members.filter((m) => !m.user.bot && canView(m, channel)).map((m) => m.id);
+          return ids;
         }),
 
       create: (type, { name, image, description, tags, reason }) =>

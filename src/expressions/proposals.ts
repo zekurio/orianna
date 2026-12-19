@@ -1,8 +1,8 @@
-import { and, asc, count, eq } from "drizzle-orm";
+import { and, asc, count, eq, sql } from "drizzle-orm";
 import { type Cause, Clock, Context, Data, Effect, Exit } from "effect";
 import { refuse, type UserError } from "../commands/command.ts";
 import type { ProposalConfig } from "../config.ts";
-import { Database } from "../db/index.ts";
+import { Database, type DB } from "../db/index.ts";
 import { polls, proposalImages, proposals } from "../db/schema.ts";
 import type { FluxerError } from "../fluxer.ts";
 import { defuseEveryone } from "../messages/body.ts";
@@ -277,33 +277,23 @@ export const makeExpressionProposals = Effect.fnUntraced(function* (
   const reserved = new Set<string>();
   /** Proposals each user has in the works, which count towards `maxOpenPerUser`. */
   const preparing = new Map<string, number>();
+  /** Piece counts fetched alongside `pending()` so `describe()` doesn't query per proposal. */
+  const pendingPieces = new WeakMap<Proposal, number>();
+  const stmts = statementsFor(db);
 
   function get(pollId: number): Proposal | undefined {
-    return db
-      .select()
-      .from(proposals)
-      .where(and(eq(proposals.pollId, pollId), eq(proposals.guildId, guildId), eq(proposals.type, kind.type)))
-      .get();
+    return stmts.get().get({ pollId, guildId, type: kind.type });
   }
 
   /** The images a proposal adds, in order. */
   function images(pollId: number): ProposalImage[] {
-    return db
-      .select()
-      .from(proposalImages)
-      .where(eq(proposalImages.pollId, pollId))
-      .orderBy(asc(proposalImages.position))
-      .all();
+    return stmts.images().all({ pollId });
   }
 
-  function pending(): { proposal: Proposal; poll: Poll }[] {
-    return db
-      .select({ proposal: proposals, poll: polls })
-      .from(proposals)
-      .innerJoin(polls, eq(polls.id, proposals.pollId))
-      .where(and(eq(proposals.guildId, guildId), eq(proposals.type, kind.type), eq(proposals.status, "pending")))
-      .orderBy(asc(polls.closesAt))
-      .all();
+  function pending(): { proposal: Proposal; poll: Poll; pieces: number }[] {
+    const rows = stmts.pending().all({ guildId, type: kind.type });
+    for (const row of rows) pendingPieces.set(row.proposal, row.pieces);
+    return rows;
   }
 
   /** Puts the expression up for a vote. Returns the poll and the names it would add. */
@@ -314,7 +304,8 @@ export const makeExpressionProposals = Effect.fnUntraced(function* (
     // Proposals still being prepared count too, so commands sent at the same
     // time can't get past the limit while their images are processed.
     const inWorks = preparing.get(proposerId) ?? 0;
-    const open = pending().filter((p) => p.proposal.proposerId === proposerId).length + inWorks;
+    const open =
+      (stmts.pendingCountByProposer().get({ guildId, type: kind.type, proposerId })?.n ?? 0) + inWorks;
     if (config.maxOpenPerUser > 0 && open >= config.maxOpenPerUser) {
       return yield* refuse(
         `You already have ${open} open ${kind.noun} proposals; wait for one to finish first.`,
@@ -525,13 +516,9 @@ export const makeExpressionProposals = Effect.fnUntraced(function* (
     yield* announce(poll, proposal, `${mention} ${subject} has been added${as} (${why}).`);
   });
 
-  function describe(proposal: Proposal, poll: Poll): string {
-    const pieces = db
-      .select({ n: count() })
-      .from(proposalImages)
-      .where(eq(proposalImages.pollId, poll.id))
-      .get()!.n;
-    const cut = pieces > 1 ? ` in ${pieces} pieces` : "";
+  function describe(proposal: Proposal, poll: Poll, pieces?: number): string {
+    const total = pieces ?? pendingPieces.get(proposal) ?? stmts.countImages().get({ pollId: poll.id })!.n;
+    const cut = total > 1 ? ` in ${total} pieces` : "";
     return `\`${poll.slug}\` ${kind.display(proposal.name)}${cut} by <@${proposal.proposerId}>, needs ${proposal.requiredYes} yes, closes ${timestamp(poll.closesAt)}`;
   }
 
@@ -587,13 +574,9 @@ export const makeExpressionProposals = Effect.fnUntraced(function* (
       const busy = names.find((n) => reserved.has(n.toLowerCase()));
       if (busy) return refuse(`Someone else is adding the ${kind.display(busy)} right now.`);
 
-      const taken = db
-        .select({ name: proposalImages.name, slug: polls.slug })
-        .from(proposalImages)
-        .innerJoin(proposals, eq(proposals.pollId, proposalImages.pollId))
-        .innerJoin(polls, eq(polls.id, proposalImages.pollId))
-        .where(and(eq(proposals.guildId, guildId), eq(proposals.type, kind.type), eq(proposals.status, "pending")))
-        .all()
+      const taken = stmts
+        .pendingNames()
+        .all({ guildId, type: kind.type })
         .find((p) => wanted.includes(p.name.toLowerCase()));
       if (taken) {
         return refuse(`The ${kind.display(taken.name)} is already up for a vote in poll \`${taken.slug}\`.`);
@@ -779,4 +762,101 @@ function notRemoved(kind: ExpressionKind, names: string[]): string {
 
 function dataUrl(mime: string, image: Uint8Array): string {
   return `data:${mime};base64,${Buffer.from(image).toString("base64")}`;
+}
+
+function makeProposalStatements(db: DB) {
+  const lazy = <T>(build: () => T) => {
+    let stmt: T | undefined;
+    return () => (stmt ??= build());
+  };
+  return {
+    get: lazy(() =>
+      db
+        .select()
+        .from(proposals)
+        .where(
+          and(
+            eq(proposals.pollId, sql.placeholder("pollId")),
+            eq(proposals.guildId, sql.placeholder("guildId")),
+            eq(proposals.type, sql.placeholder("type")),
+          ),
+        )
+        .prepare(),
+    ),
+    images: lazy(() =>
+      db
+        .select()
+        .from(proposalImages)
+        .where(eq(proposalImages.pollId, sql.placeholder("pollId")))
+        .orderBy(asc(proposalImages.position))
+        .prepare(),
+    ),
+    countImages: lazy(() =>
+      db
+        .select({ n: count() })
+        .from(proposalImages)
+        .where(eq(proposalImages.pollId, sql.placeholder("pollId")))
+        .prepare(),
+    ),
+    pending: lazy(() =>
+      db
+        .select({
+          proposal: proposals,
+          poll: polls,
+          pieces: sql<number>`(select count(*) from ${proposalImages} where ${proposalImages.pollId} = ${proposals.pollId})`,
+        })
+        .from(proposals)
+        .innerJoin(polls, eq(polls.id, proposals.pollId))
+        .where(
+          and(
+            eq(proposals.guildId, sql.placeholder("guildId")),
+            eq(proposals.type, sql.placeholder("type")),
+            eq(proposals.status, "pending"),
+          ),
+        )
+        .orderBy(asc(polls.closesAt))
+        .prepare(),
+    ),
+    pendingCountByProposer: lazy(() =>
+      db
+        .select({ n: count() })
+        .from(proposals)
+        .innerJoin(polls, eq(polls.id, proposals.pollId))
+        .where(
+          and(
+            eq(proposals.guildId, sql.placeholder("guildId")),
+            eq(proposals.type, sql.placeholder("type")),
+            eq(proposals.status, "pending"),
+            eq(proposals.proposerId, sql.placeholder("proposerId")),
+          ),
+        )
+        .prepare(),
+    ),
+    pendingNames: lazy(() =>
+      db
+        .select({ name: proposalImages.name, slug: polls.slug })
+        .from(proposalImages)
+        .innerJoin(proposals, eq(proposals.pollId, proposalImages.pollId))
+        .innerJoin(polls, eq(polls.id, proposalImages.pollId))
+        .where(
+          and(
+            eq(proposals.guildId, sql.placeholder("guildId")),
+            eq(proposals.type, sql.placeholder("type")),
+            eq(proposals.status, "pending"),
+          ),
+        )
+        .prepare(),
+    ),
+  };
+}
+
+const proposalStatements = new WeakMap<DB, ReturnType<typeof makeProposalStatements>>();
+
+function statementsFor(db: DB) {
+  let stmts = proposalStatements.get(db);
+  if (!stmts) {
+    stmts = makeProposalStatements(db);
+    proposalStatements.set(db, stmts);
+  }
+  return stmts;
 }

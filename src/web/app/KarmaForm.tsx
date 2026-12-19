@@ -13,10 +13,11 @@ import {
 } from "solid-js";
 import { FloppyDiskIcon, PlusIcon, ProhibitIcon, TrashIcon, XIcon } from "@/components/icons";
 import { EmojiPicker, type ServerEmoji } from "@/components/EmojiPicker";
+import { FieldSkeleton, Placeholder } from "@/components/loading";
 import { Problem } from "@/components/Problem";
 import { Loaded } from "@/components/result";
 import { Button } from "@/components/ui/button";
-import { DialogFooter } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   Field,
   FieldDescription,
@@ -36,7 +37,7 @@ import { numberValue, type Problems, problemAt } from "./admin/shared.tsx";
 import { Api, failureMessage, KARMA_KEYS, karmaSetupQuery } from "./api.ts";
 import { useAtomSet, useAtomValue } from "./atoms.ts";
 import { useGuild } from "./guild.tsx";
-import { KarmaSettingsSkeleton } from "./Karma.tsx";
+import { useKarmaView } from "./karmaView.ts";
 
 // The karma settings, for members with `karma.config`, in a dialog on the
 // karma page. They're the `karma` section of the bot settings, so each change
@@ -49,6 +50,11 @@ const ROOT = "/karma";
 /** `<@id>`, `<@!id>` or a bare ID, as `!karma` takes them. */
 const MEMBER = /^(?:<@!?(\d+)>|(\d+))$/;
 
+const WHEN_ITEMS = [
+  { value: "above", label: "Rises above" },
+  { value: "below", label: "Drops below" },
+];
+
 const ACTIONS: Record<KarmaRuleInput["action"], string> = {
   role: "Give a role",
   message: "Send a DM",
@@ -56,7 +62,10 @@ const ACTIONS: Record<KarmaRuleInput["action"], string> = {
   ban: "Ban",
 };
 
-const ACTION_ENTRIES = Object.entries(ACTIONS) as [KarmaRuleInput["action"], string][];
+const ACTION_ITEMS = (Object.entries(ACTIONS) as [KarmaRuleInput["action"], string][]).map(([value, label]) => ({
+  value,
+  label,
+}));
 
 const decodeInput = Schema.decodeUnknownResult(KarmaInput);
 const formatIssue = SchemaIssue.makeFormatterStandardSchemaV1();
@@ -75,6 +84,21 @@ function check(draft: KarmaInput): string[] {
   return problems;
 }
 
+/** The karma settings, over the page. */
+export function KarmaSettingsDialog() {
+  const { settingsOpen, setSettingsOpen } = useKarmaView();
+  return (
+    <Dialog open={settingsOpen()} onOpenChange={setSettingsOpen}>
+      <DialogContent class="sm:max-w-2xl" aria-describedby={undefined}>
+        <DialogHeader>
+          <DialogTitle>Karma settings</DialogTitle>
+        </DialogHeader>
+        <KarmaSettings onCancel={() => setSettingsOpen(false)} onDone={() => setSettingsOpen(false)} />
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 /** The form, once what it offers is in. */
 export function KarmaSettings(props: { onCancel: () => void; onDone: () => void }) {
   const guild = useGuild();
@@ -90,6 +114,18 @@ export function KarmaSettings(props: { onCancel: () => void; onDone: () => void 
   );
 }
 
+/** The settings form's fields, while they load, so the dialog doesn't jump when they come in. */
+function KarmaSettingsSkeleton() {
+  return (
+    <Placeholder label="Loading the settings" class="grid gap-x-6 gap-y-5 sm:grid-cols-2">
+      <FieldSkeleton />
+      <FieldSkeleton />
+      <FieldSkeleton />
+      <FieldSkeleton />
+    </Placeholder>
+  );
+}
+
 function KarmaForm(props: { setup: KarmaSetup; onCancel: () => void; onDone: () => void }) {
   const guild = useGuild();
   const save = useAtomSet(Api.mutation("setKarma"), { mode: "promiseExit" });
@@ -101,6 +137,7 @@ function KarmaForm(props: { setup: KarmaSetup; onCancel: () => void; onDone: () 
   const [rejected, setRejected] = createSignal<Problems>([]);
   const [busy, setBusy] = createSignal(false);
   const id = createUniqueId();
+  const roleItems = createMemo(() => props.setup.roles.map((role) => ({ value: role.id, label: `@${role.name}` })));
 
   const set = <K extends keyof KarmaInput>(key: K, value: KarmaInput[K]) => {
     setDraft((draft) => {
@@ -207,7 +244,7 @@ function KarmaForm(props: { setup: KarmaSetup; onCancel: () => void; onDone: () 
                   <RuleRow
                     rule={rule()}
                     at={`rules/${i}`}
-                    roles={props.setup.roles}
+                    roleItems={roleItems()}
                     problems={problems()}
                     onChange={(next) => setDraft((draft) => Object.assign(draft, { rules: draft.rules.with(i, next) }))}
                     onRemove={() =>
@@ -410,7 +447,7 @@ function RuleRow(props: {
   rule: KarmaRuleInput;
   /** Its path under `/karma`, like `rules/0`. */
   at: string;
-  roles: KarmaSetup["roles"];
+  roleItems: { value: string; label: string }[];
   problems: Problems;
   onChange: (rule: KarmaRuleInput) => void;
   onRemove: () => void;
@@ -422,10 +459,14 @@ function RuleRow(props: {
     const { roleId: _roleId, message: _message, ...rest } = props.rule;
     return rest;
   });
-  const known = createMemo(() => props.roles.some((r) => r.id === props.rule.roleId));
+  const known = createMemo(() => props.roleItems.some((r) => r.value === props.rule.roleId));
   const unknownRole = createMemo(() => {
     const roleId = props.rule.roleId;
     return roleId !== undefined && !known() ? roleId : undefined;
+  });
+  const roles = createMemo(() => {
+    const unknown = unknownRole();
+    return unknown !== undefined ? [{ value: unknown, label: "Unknown role" }, ...props.roleItems] : props.roleItems;
   });
 
   return (
@@ -435,6 +476,7 @@ function RuleRow(props: {
           When karma
         </FieldLabel>
         <Select
+          items={WHEN_ITEMS}
           value={props.rule.when}
           onValueChange={(when) => props.onChange({ ...props.rule, when: when as KarmaRuleInput["when"] })}
         >
@@ -442,8 +484,7 @@ function RuleRow(props: {
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="above">Rises above</SelectItem>
-            <SelectItem value="below">Drops below</SelectItem>
+            <For each={WHEN_ITEMS}>{(item) => <SelectItem value={item.value}>{item.label}</SelectItem>}</For>
           </SelectContent>
         </Select>
         <FieldError>{problem("when")}</FieldError>
@@ -470,6 +511,7 @@ function RuleRow(props: {
           Then
         </FieldLabel>
         <Select
+          items={ACTION_ITEMS}
           value={props.rule.action}
           // Each action takes its own argument, so the old one goes.
           onValueChange={(action) => props.onChange({ ...bare(), action: action as KarmaRuleInput["action"] })}
@@ -478,9 +520,7 @@ function RuleRow(props: {
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <For each={ACTION_ENTRIES}>
-              {([action, label]) => <SelectItem value={action}>{label}</SelectItem>}
-            </For>
+            <For each={ACTION_ITEMS}>{(item) => <SelectItem value={item.value}>{item.label}</SelectItem>}</For>
           </SelectContent>
         </Select>
         <FieldError>{problem("action")}</FieldError>
@@ -493,6 +533,7 @@ function RuleRow(props: {
               Role
             </FieldLabel>
             <Select
+              items={roles()}
               value={props.rule.roleId ?? ""}
               onValueChange={(roleId) => props.onChange({ ...bare(), roleId })}
             >
@@ -500,16 +541,7 @@ function RuleRow(props: {
                 <SelectValue placeholder="Pick a role" />
               </SelectTrigger>
               <SelectContent>
-                <Show when={unknownRole()}>
-                  {(roleId) => <SelectItem value={roleId()}>Unknown role</SelectItem>}
-                </Show>
-                <For each={props.roles}>
-                  {(role) => (
-                    <SelectItem value={role.id}>
-                      @{role.name}
-                    </SelectItem>
-                  )}
-                </For>
+                <For each={roles()}>{(role) => <SelectItem value={role.value}>{role.label}</SelectItem>}</For>
               </SelectContent>
             </Select>
             <FieldError>{problem("roleId")}</FieldError>

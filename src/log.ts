@@ -1,59 +1,66 @@
 import { createLogger, type Logger as FluxerLogger } from "@fluxerjs/core";
-import { type ConsolaInstance, type ConsolaReporter, createConsola, LogLevels } from "consola";
-import { createConsola as createBasicConsola } from "consola/basic";
-import { type ColorFunction, colors } from "consola/utils";
 import { Cause, Duration, Effect, Layer, Logger, type LogLevel, References } from "effect";
 import { AppConfig, type LogLevelName } from "./config.ts";
 
-// Everything the bot logs goes through consola to stdout: its own logs, the
-// web server's requests and the calls the app makes, and fluxer.js's logger.
-// On a terminal each line starts with its level on a coloured badge and has
-// the tag and the time on the right. Anywhere else, like under systemd,
-// they're plain lines the journal puts a time on.
+// Everything the bot logs goes to stdout: its own logs, the web server's
+// requests and the calls the app makes, and fluxer.js's logger. On a terminal
+// each line starts with its level on a coloured badge and has the tag and the
+// time on the right. Anywhere else, like under systemd, they're plain lines
+// the journal puts a time on.
 
-/** The backdrop and the text colour of each level's badge. */
-const BADGES: Record<string, [ColorFunction, ColorFunction]> = {
-  fatal: [colors.bgRed, colors.black],
-  error: [colors.bgRed, colors.black],
-  warn: [colors.bgYellow, colors.black],
-  info: [colors.bgCyan, colors.black],
+type Level = "fatal" | "error" | "warn" | "info" | "debug" | "trace";
+
+/** The ANSI background and foreground codes for each level's TTY badge. */
+const BADGE_ANSI: Record<Level, string> = {
+  fatal: "41;30",
+  error: "41;30",
+  warn: "43;30",
+  info: "46;30",
+  debug: "100;37",
+  trace: "100;37",
 };
-const GREY_BADGE: [ColorFunction, ColorFunction] = [colors.bgBlackBright, colors.white];
 
-const badged: ConsolaReporter = {
-  log: ({ type, tag, date, args }) => {
-    const [backdrop, text] = BADGES[type] ?? GREY_BADGE;
-    // Padded to the longest level, so the messages line up.
-    const badge = backdrop(text(` ${type.toUpperCase().padEnd(5)} `));
-    const [first, ...more] = args
-      .map((arg) =>
-        typeof arg === "string"
-          ? arg
-          : arg instanceof Error
-            ? (arg.stack ?? arg.message)
-            : Bun.inspect(arg, { colors: Bun.enableANSIColors }),
-      )
-      .join(" ")
-      .split("\n");
-    const left = `${badge} ${first}`;
-    const right = colors.gray([tag, date.toLocaleTimeString()].filter(Boolean).join(" "));
+const makeBadge = (level: Level): string => {
+  // Padded to the longest level, so the messages line up.
+  const text = ` ${level.toUpperCase().padEnd(5)} `;
+  return Bun.enableANSIColors ? `\x1b[${BADGE_ANSI[level]}m${text}\x1b[39;49m` : text;
+};
+
+const BADGES: Record<Level, string> = {
+  fatal: makeBadge("fatal"),
+  error: makeBadge("error"),
+  warn: makeBadge("warn"),
+  info: makeBadge("info"),
+  debug: makeBadge("debug"),
+  trace: makeBadge("trace"),
+};
+
+const gray = (text: string): string => (Bun.enableANSIColors && text ? `\x1b[90m${text}\x1b[39m` : text);
+
+const formatArg = (arg: unknown, colors: boolean): string =>
+  typeof arg === "string"
+    ? arg
+    : arg instanceof Error
+      ? (arg.stack ?? arg.message)
+      : Bun.inspect(arg, { colors });
+
+const isTTY = Boolean(process.stdout.isTTY);
+
+function writeLog(level: Level, tag: string | undefined, args: readonly unknown[]): void {
+  const colors = isTTY && Bun.enableANSIColors;
+  const text = args.map((arg) => formatArg(arg, colors)).join(" ");
+  if (isTTY) {
+    const [first = "", ...more] = text.split("\n");
+    const left = `${BADGES[level]} ${first}`;
+    const time = new Date().toLocaleTimeString();
+    const right = gray(tag ? `${tag} ${time}` : time);
     const space = (process.stdout.columns ?? 0) - Bun.stringWidth(left) - Bun.stringWidth(right);
-    process.stdout.write(`${[`${left}${" ".repeat(Math.max(space, 1))}${right}`, ...more].join("\n")}\n`);
-  },
-};
-
-// Effect and fluxer.js leave out what's below the config's `logLevel`.
-const consola = process.stdout.isTTY
-  ? createConsola({ level: LogLevels.trace, reporters: [badged] })
-  : createBasicConsola({ level: LogLevels.trace, stderr: process.stdout });
-
-const tagged = new Map<string, ConsolaInstance>();
-
-function consolaFor(tag: string | undefined): ConsolaInstance {
-  if (tag === undefined) return consola;
-  let instance = tagged.get(tag);
-  if (!instance) tagged.set(tag, (instance = consola.withTag(tag)));
-  return instance;
+    const line = `${left}${" ".repeat(Math.max(space, 1))}${right}`;
+    process.stdout.write(`${more.length > 0 ? `${line}\n${more.join("\n")}` : line}\n`);
+    return;
+  }
+  const prefix = tag ? `[${level}] [${tag}]` : `[${level}]`;
+  process.stdout.write(`${text ? `${prefix} ${text}` : prefix}\n`);
 }
 
 const TAG = "tag";
@@ -61,7 +68,7 @@ const TAG = "tag";
 /** Tags the logs of an effect with what they're about, like `http` or `fluxer`. */
 export const tagLogs = (tag: string) => Effect.annotateLogs(TAG, tag);
 
-const METHODS: Record<LogLevel.LogLevel, "fatal" | "error" | "warn" | "info" | "debug" | "trace"> = {
+const METHODS: Record<LogLevel.LogLevel, Level> = {
   All: "trace",
   Fatal: "fatal",
   Error: "error",
@@ -78,15 +85,15 @@ const fields = (annotations: Readonly<Record<string, unknown>>): string[] =>
 
 const pretty = Logger.make(({ message, logLevel, cause, fiber }) => {
   const { [TAG]: tag, ...annotations } = fiber.getRef(References.CurrentLogAnnotations);
-  const [first, ...rest] = [
+  const args = [
     ...(Array.isArray(message) ? message : [message]),
     ...fields(annotations),
     ...Cause.prettyErrors(cause),
   ];
-  consolaFor(typeof tag === "string" ? tag : undefined)[METHODS[logLevel]](first, ...rest);
+  writeLog(METHODS[logLevel], typeof tag === "string" ? tag : undefined, args);
 });
 
-/** Logs through consola instead of Effect's default logger. */
+/** Logs in the bot's format instead of Effect's default logger. */
 export const PrettyLogger = Logger.layer([pretty]);
 
 const SEVERITIES: Record<LogLevelName, LogLevel.Severity> = {
@@ -106,7 +113,7 @@ export const MinimumLogLevel = Layer.effect(
 export function fluxerLogger(level: LogLevelName): FluxerLogger {
   return createLogger({
     level,
-    sink: (level, message, extra) => consolaFor("fluxer")[level](message, ...fields(extra ?? {})),
+    sink: (level, message, extra) => writeLog(level, "fluxer", [message, ...fields(extra ?? {})]),
   });
 }
 

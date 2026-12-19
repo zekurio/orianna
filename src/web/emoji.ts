@@ -1,15 +1,13 @@
-import { emojiList } from "./emojiList.ts" with { type: "macro" };
-import type { EmojiCategory } from "./rpc.ts";
+import { emojiList } from "./emojiList.ts";
 
 // The Unicode emoji the web interface's picker offers, named the way Fluxer
-// names them. Fluxer's API doesn't list them; its client ships its own list
-// with the JoyPixels shortcodes, like `:star:` and `:grinning:`, which
-// Emojibase has too. The list is made from Emojibase's when the bot is built.
+// names them. Production builds emit a content-hashed static JSON asset in
+// scripts/build.ts, so this module is only dynamically imported in dev mode
+// and dead-code eliminated from the compiled bot.
 
-/** As one string, which takes a fraction of the memory the objects would. */
-const LIST = emojiList();
+let cached: Uint8Array<ArrayBuffer> | undefined;
 
-/** Read for each picker that asks, which is rare, rather than kept around. */
-export function unicodeEmoji(): EmojiCategory[] {
-  return JSON.parse(LIST);
+/** The Unicode emoji catalog as UTF-8 JSON bytes, built lazily on first request. */
+export function unicodeEmojiJson(): Uint8Array<ArrayBuffer> {
+  return (cached ??= new TextEncoder().encode(emojiList()));
 }

@@ -4,7 +4,7 @@ import { omit } from "solid-js";
 import { cn } from "cn";
 
 const alertVariants = cva(
-  "group/alert relative grid w-full gap-0.5 rounded-lg border px-2.5 py-2 text-left text-sm has-data-[slot=alert-action]:relative has-data-[slot=alert-action]:pr-18 has-[>svg]:grid-cols-[auto_1fr] has-[>svg]:gap-x-2 *:[svg]:row-span-2 *:[svg]:translate-y-0.5 *:[svg]:text-current *:[svg:not([class*='size-'])]:size-4",
+  "relative grid w-full gap-0.5 rounded-lg border px-2.5 py-2 text-left text-sm has-[>svg]:grid-cols-[auto_1fr] has-[>svg]:gap-x-2 *:[svg]:row-span-2 *:[svg]:translate-y-0.5 *:[svg]:text-current *:[svg:not([class*='size-'])]:size-4",
   {
     variants: {
       variant: {
@@ -33,20 +33,6 @@ function Alert(props: AlertProps) {
   );
 }
 
-function AlertTitle(props: ComponentProps<"div"> & { class?: string }) {
-  const rest = omit(props, "class");
-  return (
-    <div
-      data-slot="alert-title"
-      class={cn(
-        "font-medium group-has-[>svg]/alert:col-start-2 [&_a]:underline [&_a]:underline-offset-3 [&_a]:hover:text-foreground",
-        props.class,
-      )}
-      {...rest}
-    />
-  );
-}
-
 function AlertDescription(props: ComponentProps<"div"> & { class?: string }) {
   const rest = omit(props, "class");
   return (
@@ -61,15 +47,4 @@ function AlertDescription(props: ComponentProps<"div"> & { class?: string }) {
   );
 }
 
-function AlertAction(props: ComponentProps<"div"> & { class?: string }) {
-  const rest = omit(props, "class");
-  return (
-    <div
-      data-slot="alert-action"
-      class={cn("absolute top-2 right-2", props.class)}
-      {...rest}
-    />
-  );
-}
-
-export { Alert, AlertTitle, AlertDescription, AlertAction };
+export { Alert, AlertDescription };

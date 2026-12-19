@@ -75,38 +75,45 @@ export class Guilds extends Context.Service<
     Effect.gen(function* () {
       const shared = yield* Effect.context<Shared>();
       const { client } = yield* Fluxer;
+      const settingsStore = yield* SettingsStore;
       const parent = yield* Effect.scope;
       const built = new Map<string, { context: Context.Context<GuildServices>; scope: Scope.Closeable }>();
       // One build at a time, so a guild's services are only built once.
       const lock = yield* Semaphore.make(1);
 
       const context = (guildId: string) =>
-        lock.withPermits(1)(
-          Effect.gen(function* () {
-            const known = built.get(guildId);
-            if (known) return known.context;
-            const scope = yield* Scope.fork(parent);
-            const result = yield* Effect.exit(
-              Layer.buildWithScope(guildLayer(guildId).pipe(Layer.provide(Layer.succeedContext(shared))), scope),
-            );
-            if (Exit.isFailure(result)) {
-              yield* Scope.close(scope, Exit.void);
-              return yield* Effect.failCause(result.cause);
-            }
-            built.set(guildId, { context: result.value, scope });
-            return result.value;
-          }),
-        );
+        Effect.suspend(() => {
+          const known = built.get(guildId);
+          if (known) return Effect.succeed(known.context);
+          return lock.withPermits(1)(
+            Effect.gen(function* () {
+              const known = built.get(guildId);
+              if (known) return known.context;
+              const scope = yield* Scope.fork(parent);
+              const result = yield* Effect.exit(
+                Layer.buildWithScope(guildLayer(guildId).pipe(Layer.provide(Layer.succeedContext(shared))), scope),
+              );
+              if (Exit.isFailure(result)) {
+                yield* Scope.close(scope, Exit.void);
+                return yield* Effect.failCause(result.cause);
+              }
+              built.set(guildId, { context: result.value, scope });
+              return result.value;
+            }),
+          );
+        });
 
       return {
         context,
         forget: (guildId) =>
           lock.withPermits(1)(
-            Effect.suspend(() => {
+            Effect.gen(function* () {
               const known = built.get(guildId);
-              if (!known) return Effect.void;
-              built.delete(guildId);
-              return Scope.close(known.scope, Exit.void);
+              if (known) {
+                built.delete(guildId);
+                yield* Scope.close(known.scope, Exit.void);
+              }
+              yield* settingsStore.forget(guildId);
             }),
           ),
         ids: Effect.sync(() => [...client.guilds.keys()]),

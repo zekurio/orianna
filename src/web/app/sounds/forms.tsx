@@ -39,6 +39,7 @@ import {
   initialClipEdit,
   useClipPreview,
 } from "./ClipEditor.tsx";
+import { soundAudioUrl } from "./SoundsPage.tsx";
 
 // The soundboard's dialogs: adding a sound, editing one, and the settings.
 // Adding and editing both show the interactive waveform editor so members can
@@ -132,6 +133,8 @@ export function AddSoundForm(props: { board: Soundboard; onDone: () => void }) {
   const [busy, setBusy] = createSignal(false);
   /** Only the last file picked counts, if the member picks another while one decodes. */
   let picked = 0;
+  /** Bytes of the current picked file, read once and reused on submit. */
+  let pickedBytes: Uint8Array | null = null;
 
   const ready = createMemo(() => {
     const current = clipState();
@@ -145,6 +148,7 @@ export function AddSoundForm(props: { board: Soundboard; onDone: () => void }) {
       return setProblems((p) => ({ ...p, file: `That file is larger than ${formatBytes(maxFileBytes)}.` }));
     }
     const ticket = ++picked;
+    pickedBytes = null;
     setProblems((p) => ({ ...p, file: undefined }));
     setFile(next);
     if (!named()) setName(nameFrom(next.name));
@@ -152,10 +156,12 @@ export function AddSoundForm(props: { board: Soundboard; onDone: () => void }) {
 
     const bytes = await next.arrayBuffer();
     if (ticket !== picked) return;
+    const view = new Uint8Array(bytes);
+    pickedBytes = view;
 
     const decoded = await decodeClip(bytes, async () => {
       const exit = await transcodePreview({
-        payload: { guildId: guild().id, file: new Uint8Array(bytes) },
+        payload: { guildId: guild().id, file: view },
       });
       if (Exit.isFailure(exit)) return null;
       return exit.value;
@@ -188,7 +194,7 @@ export function AddSoundForm(props: { board: Soundboard; onDone: () => void }) {
         guildId: guild().id,
         name: trimmed,
         emoji: emoji() || null,
-        file: new Uint8Array(await chosen.arrayBuffer()),
+        file: pickedBytes ?? new Uint8Array(await chosen.arrayBuffer()),
         ...toAudioEdit(edit(), decoded),
       },
       reactivityKeys: SOUND_KEYS,
@@ -457,7 +463,6 @@ export function EditSoundForm(props: {
 }) {
   const guild = useGuild();
   const editSound = useAtomSet(Api.mutation("editSound"), { mode: "promiseExit" });
-  const loadAudio = useAtomSet(Api.mutation("soundAudio"), { mode: "promiseExit" });
   const transcodePreview = useAtomSet(Api.mutation("previewSound"), { mode: "promiseExit" });
   const preview = useClipPreview();
 
@@ -476,6 +481,8 @@ export function EditSoundForm(props: {
   const [busy, setBusy] = createSignal(false);
   const id = createUniqueId();
   let ticket = 0;
+  /** Bytes of the picked replacement file, read once and reused on submit. */
+  let replacementBytes: Uint8Array | null = null;
 
   const ready = createMemo(() => {
     const current = clipState();
@@ -487,6 +494,8 @@ export function EditSoundForm(props: {
     () => [guild().id, props.sound.id] as const,
     ([guildId, soundId]) => {
       const run = ++ticket;
+      const controller = new AbortController();
+      replacementBytes = null;
       preview.stop();
       setName(untrack(() => props.sound.name));
       setEmoji(untrack(() => props.sound.emoji?.emoji ?? ""));
@@ -494,17 +503,21 @@ export function EditSoundForm(props: {
       setProblems({});
       setClipState({ kind: "loading" });
       void (async () => {
-        const exit = await loadAudio({ payload: { guildId, id: soundId } });
-        if (run !== ticket) return;
-        if (Exit.isFailure(exit)) {
-          setClipState({ kind: "undecodable" });
+        let buffer: ArrayBuffer;
+        try {
+          const response = await fetch(soundAudioUrl(guildId, soundId), { signal: controller.signal });
+          if (!response.ok) {
+            if (run === ticket) setClipState({ kind: "undecodable" });
+            return;
+          }
+          buffer = await response.arrayBuffer();
+        } catch {
+          if (run === ticket) setClipState({ kind: "undecodable" });
           return;
         }
-        const bytes = exit.value;
-        const copy = new Uint8Array(bytes.byteLength);
-        copy.set(bytes);
-        const decoded = await decodeClip(copy.buffer, async () => {
-          const transcoded = await transcodePreview({ payload: { guildId, file: bytes } });
+        if (run !== ticket) return;
+        const decoded = await decodeClip(buffer, async () => {
+          const transcoded = await transcodePreview({ payload: { guildId, file: new Uint8Array(buffer) } });
           return Exit.isSuccess(transcoded) ? transcoded.value : null;
         });
         if (run !== ticket) return;
@@ -518,6 +531,7 @@ export function EditSoundForm(props: {
       })();
       return () => {
         ticket++;
+        controller.abort();
         preview.stop();
       };
     },
@@ -530,15 +544,18 @@ export function EditSoundForm(props: {
       return setProblems((p) => ({ ...p, file: `That file is larger than ${formatBytes(maxFileBytes)}.` }));
     }
     const run = ++ticket;
+    replacementBytes = null;
     setProblems((p) => ({ ...p, file: undefined }));
     setReplacement(next);
     setClipState({ kind: "loading" });
 
     const bytes = await next.arrayBuffer();
     if (run !== ticket) return;
+    const view = new Uint8Array(bytes);
+    replacementBytes = view;
     const decoded = await decodeClip(bytes, async () => {
       const transcoded = await transcodePreview({
-        payload: { guildId: guild().id, file: new Uint8Array(bytes) },
+        payload: { guildId: guild().id, file: view },
       });
       return Exit.isSuccess(transcoded) ? transcoded.value : null;
     });
@@ -590,7 +607,7 @@ export function EditSoundForm(props: {
           ? {
               audio: {
                 ...toAudioEdit(edit(), decoded),
-                file: nextFile ? new Uint8Array(await nextFile.arrayBuffer()) : null,
+                file: nextFile ? (replacementBytes ?? new Uint8Array(await nextFile.arrayBuffer())) : null,
               },
             }
           : {}),

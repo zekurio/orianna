@@ -90,8 +90,9 @@ const run = Effect.fnUntraced(function* (hangups: Queue.Queue<void>) {
     Effect.gen(function* () {
       const { client } = yield* Fluxer;
       yield* Effect.logInfo(`logged in as ${client.user?.username} on ${instance}`).pipe(tagLogs("fluxer"));
-      yield* SubscriptionRef.update(milestones.logins, (n) => n + 1);
-      yield* catchUpPolls;
+      // Run poll catch-up before kicking off per-guild role-menu syncs so the
+      // two startup REST bursts don't overlap and double peak startup memory.
+      yield* catchUpPolls.pipe(Effect.ensuring(SubscriptionRef.update(milestones.logins, (n) => n + 1)));
     }),
   );
   // fluxer.js reconnects on its own; a resume picks up where the connection
@@ -157,7 +158,7 @@ const main = Effect.gen(function* () {
     const error = Cause.squash(cause);
     return Effect.logError(error instanceof ConfigError ? error.message : cause);
   }),
-  // Everything logs through consola, from the first line to the last.
+  // Everything logs through PrettyLogger, from the first line to the last.
   Effect.provide(PrettyLogger),
 );
 

@@ -1,7 +1,7 @@
-import { and, asc, count, desc, eq, gt, inArray, ne, sql } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import { Context, Effect, Layer, Semaphore } from "effect";
 import type { KarmaConfig, KarmaRule } from "../config.ts";
-import { Database, type Transaction } from "../db/index.ts";
+import { Database, type DB, type Transaction } from "../db/index.ts";
 import { karma, karmaVotes } from "../db/schema.ts";
 import { parseEmoji, type ReactionEmoji, reactionKey } from "../emoji.ts";
 import type { FluxerError } from "../fluxer.ts";
@@ -89,6 +89,7 @@ export class Karma extends Context.Service<
       const { id: guildId } = yield* CurrentGuild;
       // One change at a time, so the rules see each in turn, and act on them in order.
       const lock = yield* Semaphore.make(1);
+      const stmts = statementsFor(db);
 
       /** Adds `amount` to the member's karma. */
       function add(tx: Transaction, userId: string, amount: number): Change {
@@ -144,28 +145,13 @@ export class Karma extends Context.Service<
 
       /** Whether the member already voted on the message. */
       const voted = (messageId: string, voterId: string) =>
-        db
-          .select()
-          .from(karmaVotes)
-          .where(and(eq(karmaVotes.messageId, messageId), eq(karmaVotes.voterId, voterId)))
-          .get() !== undefined;
+        stmts.voted().get(messageId, voterId) !== null;
 
       /** Records a vote and what it changes, unless the member voted on the message already or used up their hour. */
       function vote(config: KarmaConfig, messageId: string, voterId: string, authorId: string, value: 1 | -1) {
         return db.transaction((tx): Change[] => {
           const now = new Date();
-          const given =
-            tx
-              .select({ n: count() })
-              .from(karmaVotes)
-              .where(
-                and(
-                  eq(karmaVotes.guildId, guildId),
-                  eq(karmaVotes.voterId, voterId),
-                  gt(karmaVotes.votedAt, new Date(now.getTime() - HOUR)),
-                ),
-              )
-              .get()?.n ?? 0;
+          const given = stmts.givenVotes().get(guildId, voterId, now.getTime() - HOUR)?.n ?? 0;
           if (given >= config.votesPerHour) return [];
           const recorded = tx
             .insert(karmaVotes)
@@ -184,12 +170,14 @@ export class Karma extends Context.Service<
         reacted: (channelId, messageId, voterId, emoji) =>
           Effect.gen(function* () {
             const config = (yield* settings.get).karma;
-            if (!config || config.blocklist.includes(voterId)) return;
+            if (!config) return;
+            const compiled = compileKarmaConfig(config);
+            if (compiled.blocklist.has(voterId)) return;
             const key = reactionKey(emoji);
-            const value = !key ? 0 : keysOf(config.upvotes).has(key) ? 1 : keysOf(config.downvotes).has(key) ? -1 : 0;
+            const value = !key ? 0 : compiled.upvotes.has(key) ? 1 : compiled.downvotes.has(key) ? -1 : 0;
             if (value === 0 || voted(messageId, voterId)) return;
             const author = yield* guild.author(channelId, messageId);
-            if (!author || author.bot || author.id === voterId || config.blocklist.includes(author.id)) return;
+            if (!author || author.bot || author.id === voterId || compiled.blocklist.has(author.id)) return;
             yield* lock.withPermits(1)(
               Effect.forEach(vote(config, messageId, voterId, author.id, value), (change) =>
                 applyRules(config.rules, change),
@@ -197,67 +185,60 @@ export class Karma extends Context.Service<
             );
           }),
 
-        of: (userId) =>
-          Effect.sync(
-            () =>
-              db
-                .select({ value: karma.value })
-                .from(karma)
-                .where(and(eq(karma.guildId, guildId), eq(karma.userId, userId)))
-                .get()?.value ?? 0,
-          ),
+        of: (userId) => Effect.sync(() => stmts.of().get(guildId, userId)?.value ?? 0),
 
-        top: (limit) =>
-          Effect.sync(() =>
-            db
-              .select({ userId: karma.userId, value: karma.value })
-              .from(karma)
-              .where(and(eq(karma.guildId, guildId), ne(karma.value, 0)))
-              .orderBy(desc(karma.value))
-              .limit(limit)
-              .all(),
-          ),
+        top: (limit) => Effect.sync(() => stmts.top().all(guildId, limit)),
 
         ranked: ({ limit, userIds }) =>
           Effect.sync(() => {
-            if (userIds?.length === 0) return [];
-            const board = db
-              .select({
-                userId: karma.userId,
-                value: karma.value,
-                rank: sql<number>`rank() over (order by ${karma.value} desc)`.as("rank"),
-              })
-              .from(karma)
-              .where(and(eq(karma.guildId, guildId), ne(karma.value, 0)))
-              .as("board");
-            const query = db
-              .select()
-              .from(board)
-              .where(userIds ? inArray(board.userId, [...userIds]) : undefined)
-              .orderBy(asc(board.rank), asc(board.userId))
-              .$dynamic();
-            return (limit === undefined ? query : query.limit(limit)).all();
+            if (userIds?.length === 0 || limit === 0) return [];
+            if (!userIds) {
+              const rows =
+                limit === undefined ? stmts.rankedAll().all(guildId) : stmts.rankedTop().all(guildId, limit);
+              let rank = 1;
+              return rows.map((row, i) => {
+                if (i > 0 && row.value !== rows[i - 1]!.value) rank = i + 1;
+                return { userId: row.userId, value: row.value, rank };
+              });
+            }
+            if (userIds.length === 1) {
+              const row = stmts.rankedSingle().get(guildId, userIds[0]!);
+              return row ? [row] : [];
+            }
+            const idsJson = JSON.stringify(userIds);
+            return limit !== undefined && limit >= 0
+              ? stmts.rankedSearchLimit().all(guildId, idsJson, limit)
+              : stmts.rankedSearch().all(guildId, idsJson);
           }),
 
         recentVotes: (voterId) =>
           Effect.sync(() =>
-            db
-              .select({ votedAt: karmaVotes.votedAt })
-              .from(karmaVotes)
-              .where(
-                and(
-                  eq(karmaVotes.guildId, guildId),
-                  eq(karmaVotes.voterId, voterId),
-                  gt(karmaVotes.votedAt, new Date(Date.now() - HOUR)),
-                ),
-              )
-              .orderBy(asc(karmaVotes.votedAt))
-              .all()
-              .map((row) => row.votedAt),
+            stmts.recentVotes().all(guildId, voterId, Date.now() - HOUR).map((row) => new Date(row.votedAt)),
           ),
       };
     }),
   );
+}
+
+interface CompiledKarmaConfig {
+  readonly upvotes: ReadonlySet<string>;
+  readonly downvotes: ReadonlySet<string>;
+  readonly blocklist: ReadonlySet<string>;
+}
+
+const compiledKarmaConfigs = new WeakMap<KarmaConfig, CompiledKarmaConfig>();
+
+function compileKarmaConfig(config: KarmaConfig): CompiledKarmaConfig {
+  let compiled = compiledKarmaConfigs.get(config);
+  if (!compiled) {
+    compiled = {
+      upvotes: keysOf(config.upvotes),
+      downvotes: keysOf(config.downvotes),
+      blocklist: new Set(config.blocklist),
+    };
+    compiledKarmaConfigs.set(config, compiled);
+  }
+  return compiled;
 }
 
 /** The keys of the emoji in a list from the settings. */
@@ -278,4 +259,138 @@ function crossed(rule: KarmaRule): string {
 /** Like "above 10: role", for the log. */
 function ruleName(rule: KarmaRule): string {
   return `${rule.when} ${rule.value}: ${rule.action}`;
+}
+
+/** Single-query telescoping rank CTE over the covering `(guild_id, value)` index. */
+const RANKED_SEARCH_BASE = `
+  deltas AS (
+    SELECT
+      user_id,
+      value,
+      CASE
+        WHEN prev_val IS NULL THEN (
+          SELECT COUNT(*) FROM karma k
+          WHERE k.guild_id = ?1 AND k.value > matched.value AND (matched.value > 0 OR k.value != 0)
+        )
+        WHEN value = prev_val THEN 0
+        WHEN value < 0 AND prev_val >= 0 THEN (
+          SELECT COUNT(*) FROM karma k
+          WHERE k.guild_id = ?1 AND k.value > matched.value AND k.value <= matched.prev_val AND k.value != 0
+        )
+        ELSE (
+          SELECT COUNT(*) FROM karma k
+          WHERE k.guild_id = ?1 AND k.value > matched.value AND k.value <= matched.prev_val
+        )
+      END AS delta
+    FROM matched
+  )
+  SELECT
+    user_id AS userId,
+    value,
+    1 + SUM(delta) OVER (ORDER BY value DESC, user_id ASC) AS rank
+  FROM deltas
+  ORDER BY value DESC, user_id ASC`;
+
+const RANKED_SEARCH_SQL = `
+  WITH matched AS (
+    SELECT
+      user_id,
+      value,
+      LAG(value) OVER (ORDER BY value DESC, user_id ASC) AS prev_val
+    FROM karma
+    WHERE guild_id = ?1
+      AND user_id IN (SELECT value FROM json_each(?2))
+      AND value != 0
+    ORDER BY value DESC, user_id ASC
+  ),${RANKED_SEARCH_BASE}`;
+
+const RANKED_SEARCH_LIMIT_SQL = `
+  WITH limited AS (
+    SELECT user_id, value
+    FROM karma
+    WHERE guild_id = ?1
+      AND user_id IN (SELECT value FROM json_each(?2))
+      AND value != 0
+    ORDER BY value DESC, user_id ASC
+    LIMIT ?3
+  ),
+  matched AS (
+    SELECT
+      user_id,
+      value,
+      LAG(value) OVER (ORDER BY value DESC, user_id ASC) AS prev_val
+    FROM limited
+  ),${RANKED_SEARCH_BASE}`;
+
+function makeKarmaStatements(db: DB) {
+  const client = db.$client;
+  const lazy = <T>(build: () => T) => {
+    let stmt: T | undefined;
+    return () => (stmt ??= build());
+  };
+  return {
+    voted: lazy(() =>
+      client.query<{ readonly one: number }, [string, string]>(
+        "SELECT 1 AS one FROM karma_votes WHERE message_id = ?1 AND voter_id = ?2",
+      ),
+    ),
+    of: lazy(() =>
+      client.query<{ readonly value: number }, [string, string]>(
+        "SELECT value FROM karma WHERE guild_id = ?1 AND user_id = ?2",
+      ),
+    ),
+    top: lazy(() =>
+      client.query<{ userId: string; value: number }, [string, number]>(
+        "SELECT user_id AS userId, value FROM karma WHERE guild_id = ?1 AND value != 0 ORDER BY value DESC LIMIT ?2",
+      ),
+    ),
+    rankedTop: lazy(() =>
+      client.query<{ userId: string; value: number }, [string, number]>(
+        "SELECT user_id AS userId, value FROM karma WHERE guild_id = ?1 AND value != 0 ORDER BY value DESC, user_id ASC LIMIT ?2",
+      ),
+    ),
+    rankedAll: lazy(() =>
+      client.query<{ userId: string; value: number }, [string]>(
+        "SELECT user_id AS userId, value FROM karma WHERE guild_id = ?1 AND value != 0 ORDER BY value DESC, user_id ASC",
+      ),
+    ),
+    rankedSingle: lazy(() =>
+      client.query<{ userId: string; value: number; rank: number }, [string, string]>(
+        `SELECT user_id AS userId, value,
+          1 + (
+            SELECT COUNT(*) FROM karma k
+            WHERE k.guild_id = ?1 AND k.value > karma.value AND (karma.value > 0 OR k.value != 0)
+          ) AS rank
+        FROM karma
+        WHERE guild_id = ?1 AND user_id = ?2 AND value != 0`,
+      ),
+    ),
+    rankedSearch: lazy(() =>
+      client.query<{ userId: string; value: number; rank: number }, [string, string]>(RANKED_SEARCH_SQL),
+    ),
+    rankedSearchLimit: lazy(() =>
+      client.query<{ userId: string; value: number; rank: number }, [string, string, number]>(RANKED_SEARCH_LIMIT_SQL),
+    ),
+    recentVotes: lazy(() =>
+      client.query<{ readonly votedAt: number }, [string, string, number]>(
+        "SELECT voted_at AS votedAt FROM karma_votes WHERE guild_id = ?1 AND voter_id = ?2 AND voted_at > ?3 ORDER BY voted_at ASC",
+      ),
+    ),
+    givenVotes: lazy(() =>
+      client.query<{ readonly n: number }, [string, string, number]>(
+        "SELECT COUNT(*) AS n FROM karma_votes WHERE guild_id = ?1 AND voter_id = ?2 AND voted_at > ?3",
+      ),
+    ),
+  };
+}
+
+const karmaStatements = new WeakMap<DB, ReturnType<typeof makeKarmaStatements>>();
+
+function statementsFor(db: DB) {
+  let stmts = karmaStatements.get(db);
+  if (!stmts) {
+    stmts = makeKarmaStatements(db);
+    karmaStatements.set(db, stmts);
+  }
+  return stmts;
 }

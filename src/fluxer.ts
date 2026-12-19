@@ -1,7 +1,10 @@
-import { Client, type ClientEventName, type ClientEvents, type Message } from "@fluxerjs/core";
+import { Client, type ClientEventName, type ClientEvents, EmbedBuilder, Routes } from "@fluxerjs/core";
 import { Cause, Context, Data, Effect, Exit, FiberSet, Layer, Option, Redacted, type Scope } from "effect";
 import { AppConfig, readToken } from "./config.ts";
+import { parseEmoji } from "./emoji.ts";
 import { fluxerLogger, millis, tagLogs } from "./log.ts";
+import type { MessageBody } from "./messages/body.ts";
+import { editOptions, NO_MENTIONS } from "./messages/fluxer.ts";
 
 // Every call into fluxer.js goes through `request`, so failures arrive as a
 // FluxerError instead of a rejected promise. fluxer.js already waits out rate
@@ -109,17 +112,101 @@ export class Fluxer extends Context.Service<
   );
 }
 
-/** Every non-bot user who reacted to `message` with `emoji`. */
-export const reactionUsers = Effect.fnUntraced(function* (message: Message, emoji: string) {
+/** How Fluxer reaction routes expect an emoji path segment (before URI encoding). */
+function emojiWire(emoji: string): string {
+  return parseEmoji(emoji)?.api ?? emoji;
+}
+
+/** Edits a message directly over REST without fetching it first. */
+export function editMessage(
+  client: Client,
+  channelId: string,
+  messageId: string,
+  body: MessageBody,
+  action: string,
+): Effect.Effect<void, FluxerError> {
+  return request(action, () => {
+    const options = editOptions(body, NO_MENTIONS);
+    return client.rest.patch(Routes.channelMessage(channelId, messageId), {
+      body: {
+        content: options.content ?? null,
+        embeds: options.embeds?.map((e) => (e instanceof EmbedBuilder ? e.toJSON() : e)) ?? [],
+        allowed_mentions: { parse: [] as string[] },
+      },
+    });
+  }).pipe(Effect.asVoid);
+}
+
+/** Adds the bot's reaction directly over REST without fetching the message. */
+export function reactToMessage(
+  client: Client,
+  channelId: string,
+  messageId: string,
+  emoji: string,
+): Effect.Effect<void, FluxerError> {
+  return request("adding a reaction", () =>
+    client.rest.put(Routes.channelMessageReactionMe(channelId, messageId, emojiWire(emoji))),
+  ).pipe(Effect.asVoid);
+}
+
+/** Removes a user's reaction directly over REST without fetching the message. */
+export function removeMessageReaction(
+  client: Client,
+  channelId: string,
+  messageId: string,
+  emoji: string,
+  userId: string,
+): Effect.Effect<void, FluxerError> {
+  return request("removing a reaction", () =>
+    client.rest.delete(Routes.channelMessageReactionUser(channelId, messageId, emojiWire(emoji), userId)),
+  ).pipe(Effect.asVoid);
+}
+
+/** Clears every reaction of `emoji` directly over REST without fetching the message. */
+export function clearMessageReaction(
+  client: Client,
+  channelId: string,
+  messageId: string,
+  emoji: string,
+): Effect.Effect<void, FluxerError> {
+  return request("clearing a reaction", () =>
+    client.rest.delete(Routes.channelMessageReaction(channelId, messageId, emojiWire(emoji))),
+  ).pipe(Effect.asVoid);
+}
+
+interface ReactionUser {
+  readonly id: string;
+  readonly bot?: boolean;
+}
+
+type ReactionUsersResponse =
+  | ReactionUser[]
+  | {
+      readonly items?: readonly ReactionUser[];
+      readonly users?: readonly ReactionUser[];
+      readonly has_more?: boolean;
+      readonly next_after?: string | null;
+    };
+
+/** Every non-bot user who reacted to a message with `emoji`, directly over REST. */
+export const reactionUsers = Effect.fnUntraced(function* (
+  client: Client,
+  channelId: string,
+  messageId: string,
+  emoji: string,
+) {
+  const base = Routes.channelMessageReactionUsers(channelId, messageId, emojiWire(emoji));
   const userIds: string[] = [];
   let after: string | undefined;
   for (;;) {
-    const page = yield* request("listing reactions", () =>
-      message.fetchReactionUsersPage(emoji, { limit: 100, after }),
-    );
-    userIds.push(...page.users.filter((u) => !u.bot).map((u) => u.id));
-    if (!page.hasMore || !page.nextAfter) return userIds;
-    after = page.nextAfter;
+    const route = after ? `${base}?limit=100&after=${encodeURIComponent(after)}` : `${base}?limit=100`;
+    const data = yield* request("listing reactions", () => client.rest.get<ReactionUsersResponse>(route));
+    const users = Array.isArray(data) ? data : (data.items ?? data.users ?? []);
+    for (const u of users) {
+      if (!u.bot) userIds.push(u.id);
+    }
+    if (Array.isArray(data) || !data.has_more || !data.next_after) return userIds;
+    after = data.next_after;
   }
 });
 
@@ -132,18 +219,23 @@ export const login = Effect.gen(function* () {
 /**
  * Runs `handle` for each `event` until the scope closes. Each event gets a
  * fiber of its own, and what fails is logged; closing the scope stops
- * listening and interrupts handlers still running.
+ * listening and interrupts handlers still running. When `filter` returns false
+ * or `handle` returns `Effect.void`, no fiber is forked.
  */
 export const listen = <K extends ClientEventName, E, R>(
   event: K,
   label: string,
   handle: (...args: ClientEvents[K]) => Effect.Effect<void, E, R>,
+  filter?: (...args: ClientEvents[K]) => boolean,
 ): Effect.Effect<void, never, Fluxer | Scope.Scope | R> =>
   Effect.gen(function* () {
     const { client } = yield* Fluxer;
     const run = yield* FiberSet.makeRuntime<R>();
     const listener = (...args: ClientEvents[K]) => {
-      run(handle(...args).pipe(Effect.catchCause(logFailure(label))));
+      if (filter && !filter(...args)) return;
+      const effect = handle(...args);
+      if (effect === Effect.void) return;
+      run(effect.pipe(Effect.catchCause(logFailure(label))));
     };
     client.on(event, listener);
     yield* Effect.addFinalizer(() => Effect.sync(() => client.off(event, listener)));

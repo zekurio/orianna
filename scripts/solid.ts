@@ -7,18 +7,22 @@ import { transform } from "@solidjs/compiler";
 // scripts/build.ts for the compiled bot. @ui-sdk/solid ships compiled
 // already, under its default export condition.
 
+export function transformSolid(source: string, filename: string): string {
+  return transform(source, {
+    filename,
+    generate: "dom",
+    moduleName: "@solidjs/web",
+    dev: process.env.NODE_ENV !== "production",
+  }).code;
+}
+
 const solid: BunPlugin = {
   name: "solid",
   setup(build) {
-    build.onLoad({ filter: /[\\/]src[\\/]web[\\/]app[\\/].*\.tsx$/ }, async ({ path }) => {
-      const { code } = transform(await Bun.file(path).text(), {
-        filename: path,
-        generate: "dom",
-        moduleName: "@solidjs/web",
-        dev: process.env.NODE_ENV !== "production",
-      });
-      return { contents: code, loader: "ts" };
-    });
+    build.onLoad({ filter: /[\\/]src[\\/]web[\\/]app[\\/].*\.tsx$/ }, async ({ path }) => ({
+      contents: transformSolid(await Bun.file(path).text(), path),
+      loader: "ts",
+    }));
   },
 };
 
