@@ -24,11 +24,13 @@ const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
 /**
  * Builds the ffmpeg audio filter chain from the member's edit options.
- * When `maxSeconds > 0`, `atrim` cuts before fade-out so the fade lands at
- * the actual end of the clip.
+ * Downmixing to mono first keeps `silenceremove`, `loudnorm`, and edit
+ * filters on one channel and measures loudness on the mono signal that
+ * actually ships. When `maxSeconds > 0`, `atrim` cuts before fade-out so
+ * the fade lands at the actual end of the clip.
  */
 function buildFilter(trim: Trim, estimatedMs: number): string {
-  const filters: string[] = [];
+  const filters: string[] = ["aformat=channel_layouts=mono"];
   if (trim.trimSilence !== false) {
     filters.push("silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.05");
   }
